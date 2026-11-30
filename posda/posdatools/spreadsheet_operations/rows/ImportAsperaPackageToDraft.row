@@ -1,0 +1,6 @@
+:operation_name: ImportAsperaPackageToDraft
+:command_line: ImportAsperaPackageToDraft.py <?bkgrnd_id?> <draft_id> "<package_folder>" <notify>
+:operation_type: background_process
+:input_line_format:
+:tags: ['import']
+:can_chain:
