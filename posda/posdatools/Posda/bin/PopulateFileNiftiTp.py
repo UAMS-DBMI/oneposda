@@ -9,42 +9,17 @@ from posda.database import Database
 from posda.queries import Query
 from posda.background.process import BackgroundProcess
 from posda.nifti.parser import NiftiParser, InvalidNiftiHeaderError
+from posda.nifti.file_nifti import file_nifti_column_values
 
 about="""\
 This script detects nifti files in an activity and parses them into the File Nifti Table.
 """
 
 def set_insert_parms(nifti, file_id):
-    parms = [file_id]
-    set_remaining_parms(parms, nifti)
-    return parms
+    return [file_id, *file_nifti_column_values(nifti)]
 
 def set_update_parms(nifti, file_id):
-    parms = []
-    set_remaining_parms(parms, nifti)
-    parms.append(file_id)
-    return parms
-
-def set_remaining_parms(parms, nifti):
-    p = nifti.header_parsed
-    parms.extend([
-        p['magic'],
-        nifti.is_zipped,
-        p['descrip'], p['aux_file'], p['bitpix'], p['datatype'],
-        p['dim'][0], p['dim'][1], p['dim'][2], p['dim'][3],
-        p['dim'][4], p['dim'][5], p['dim'][6], p['dim'][7],
-        p['pixdim'][0], p['pixdim'][1], p['pixdim'][2], p['pixdim'][3],
-        p['pixdim'][4], p['pixdim'][5], p['pixdim'][6], p['pixdim'][7],
-        p['intent_code'], p['intent_name'], p['intent_p1'],
-        p['intent_p2'], p['intent_p3'], p['cal_max'], p['cal_min'],
-        p['scl_slope'], p['scl_inter'], p['slice_start'], p['slice_end'],
-        p['slice_code'], p['sform_code'], p['srow_x'][0], p['srow_x'][1],
-        p['srow_x'][2], p['srow_x'][3], p['srow_y'][0], p['srow_y'][1],
-        p['srow_y'][2], p['srow_y'][3], p['srow_z'][0], p['srow_z'][1],
-        p['srow_z'][2], p['srow_z'][3], p['xyzt_units'], p['qform_code'],
-        p['quatern_b'], p['quatern_c'], p['quatern_d'], p['qoffset_x'],
-        p['qoffset_y'], p['qoffset_z'], p['vox_offset']
-    ])
+    return [*file_nifti_column_values(nifti), file_id]
 
 def main(args):
 
