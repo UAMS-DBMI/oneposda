@@ -3088,7 +3088,8 @@ async def create_recordset_draft(
     # Non-DICOM files carry their file_import name; DICOM stays null (see the
     # add_dataset_module_tables DDL / file-name notes).
     populate_from_timepoint_q = """
-        insert into recordset_draft_file (recordset_draft_id, file_id, file_name)
+        insert into recordset_draft_file
+            (recordset_draft_id, file_id, file_name, activity_timepoint_id)
         select $1, atf.file_id,
                case when f.is_dicom_file then null
                     else (select fi.file_name
@@ -3096,14 +3097,16 @@ async def create_recordset_draft(
                           where fi.file_id = atf.file_id
                           order by fi.file_import_time desc nulls last, fi.import_event_id desc
                           limit 1)
-               end
+               end,
+               $2
         from activity_timepoint_file atf
         join file f on f.file_id = atf.file_id
         where atf.activity_timepoint_id = $2
         """
     clone_from_release_q = """\
-        insert into recordset_draft_file (recordset_draft_id, file_id, file_name)
-        select $1, rrf.file_id, rrf.file_name
+        insert into recordset_draft_file
+            (recordset_draft_id, file_id, file_name, import_event_id, activity_timepoint_id)
+        select $1, rrf.file_id, rrf.file_name, rrf.import_event_id, rrf.activity_timepoint_id
         from recordset_release_file rrf
         where rrf.recordset_release_id = $2
         on conflict (recordset_draft_id, file_id, file_name) do nothing;
@@ -3661,18 +3664,20 @@ async def _plan_non_dicom_names(conn, draft_id: int, incoming: list[tuple[int, O
 
 
 async def _insert_draft_pairs(conn, draft_id: int,
-                              pairs: list[tuple[int, Optional[str]]]) -> list:
+                              pairs: list[tuple[int, Optional[str]]],
+                              activity_timepoint_id: Optional[int] = None) -> list:
     if not pairs:
         return []
     return await conn.fetch(
         """
-        insert into recordset_draft_file (recordset_draft_id, file_id, file_name)
-        select $1, x.file_id, x.file_name
+        insert into recordset_draft_file
+            (recordset_draft_id, file_id, file_name, activity_timepoint_id)
+        select $1, x.file_id, x.file_name, $4::int
         from unnest($2::int[], $3::text[]) as x(file_id, file_name)
         on conflict (recordset_draft_id, file_id, file_name) do nothing
         returning recordset_draft_file_id, file_id, file_name
         """,
-        draft_id, [f for f, _ in pairs], [n for _, n in pairs],
+        draft_id, [f for f, _ in pairs], [n for _, n in pairs], activity_timepoint_id,
     )
 
 
@@ -4322,7 +4327,8 @@ class SeriesApplyRequest(BaseModel):
 # Insert one activity series' files into the draft (DICOM -> null name). Shared
 # by replace and add; on conflict skips an exact (file, name) repeat.
 _INSERT_SERIES_FILES_Q = """
-    insert into recordset_draft_file (recordset_draft_id, file_id, file_name)
+    insert into recordset_draft_file
+        (recordset_draft_id, file_id, file_name, activity_timepoint_id)
     select $1, atf.file_id,
            case when f.is_dicom_file then null
                 else (select fi.file_name
@@ -4330,7 +4336,8 @@ _INSERT_SERIES_FILES_Q = """
                       where fi.file_id = atf.file_id
                       order by fi.file_import_time desc nulls last, fi.import_event_id desc
                       limit 1)
-           end
+           end,
+           $2
     from activity_timepoint_file atf
     join file f          on f.file_id = atf.file_id
     join file_series fse on fse.file_id = atf.file_id
@@ -4370,7 +4377,7 @@ async def _add_timepoint_non_dicom(conn, draft_id: int, timepoint_id: int,
     rows = await conn.fetch(_TIMEPOINT_NON_DICOM_Q, draft_id, timepoint_id)
     to_insert, removed, skipped = await _plan_non_dicom_names(
         conn, draft_id, [(r["file_id"], r["file_name"]) for r in rows], on_name_conflict)
-    added = await _insert_draft_pairs(conn, draft_id, to_insert)
+    added = await _insert_draft_pairs(conn, draft_id, to_insert, timepoint_id)
     return len(added), removed, skipped
 
 
@@ -4538,14 +4545,16 @@ _CHANGED_SERIES_UIDS = """
 # Insert an activity timepoint's DICOM files for the given series UIDs (DICOM ->
 # null name). $1 draft, $2 timepoint, $3 uid array.
 _INSERT_SOURCE_SERIES_BY_UIDS = """
-    insert into recordset_draft_file (recordset_draft_id, file_id, file_name)
+    insert into recordset_draft_file
+        (recordset_draft_id, file_id, file_name, activity_timepoint_id)
     select $1, atf.file_id,
            case when f.is_dicom_file then null
                 else (select fi.file_name from file_import fi
                       where fi.file_id = atf.file_id
                       order by fi.file_import_time desc nulls last, fi.import_event_id desc
                       limit 1)
-           end
+           end,
+           $2
     from activity_timepoint_file atf
     join file f          on f.file_id = atf.file_id
     join file_series fse on fse.file_id = atf.file_id
@@ -4913,7 +4922,25 @@ async def merge_release_into_draft(draft_id: int, payload: RecordsetDraftRelease
             to_insert, removed, skipped_names = await _plan_non_dicom_names(
                 conn, draft_id, [(r["file_id"], r["file_name"]) for r in missing],
                 payload.on_name_conflict)
-            added = await _insert_draft_pairs(conn, draft_id, to_insert)
+            # Copy the kept release rows, provenance included.
+            added = await conn.fetch(
+                """
+                insert into recordset_draft_file
+                    (recordset_draft_id, file_id, file_name,
+                     import_event_id, activity_timepoint_id)
+                select $1, rrf.file_id, rrf.file_name,
+                       rrf.import_event_id, rrf.activity_timepoint_id
+                from recordset_release_file rrf
+                join unnest($3::int[], $4::text[]) as x(file_id, file_name)
+                  on x.file_id = rrf.file_id
+                 and x.file_name is not distinct from rrf.file_name
+                where rrf.recordset_release_id = $2
+                on conflict (recordset_draft_id, file_id, file_name) do nothing
+                returning recordset_draft_file_id
+                """,
+                draft_id, payload.compare_release_id,
+                [f for f, _ in to_insert], [n for _, n in to_insert],
+            )
     except HTTPException:
         raise
     except Exception as e:
@@ -4969,8 +4996,10 @@ async def replace_all_recordset_draft(
                 # A release's memberships carry their names already.
                 added = await conn.fetch(
                     """
-                    insert into recordset_draft_file (recordset_draft_id, file_id, file_name)
-                    select $1, file_id, file_name
+                    insert into recordset_draft_file
+                        (recordset_draft_id, file_id, file_name,
+                         import_event_id, activity_timepoint_id)
+                    select $1, file_id, file_name, import_event_id, activity_timepoint_id
                     from recordset_release_file
                     where recordset_release_id = $2
                     on conflict (recordset_draft_id, file_id, file_name) do nothing
@@ -4981,14 +5010,16 @@ async def replace_all_recordset_draft(
             else:
                 added = await conn.fetch(
                     """
-                    insert into recordset_draft_file (recordset_draft_id, file_id, file_name)
+                    insert into recordset_draft_file
+                        (recordset_draft_id, file_id, file_name, activity_timepoint_id)
                     select $1, atf.file_id,
                            case when f.is_dicom_file then null
                                 else (select fi.file_name from file_import fi
                                       where fi.file_id = atf.file_id
                                       order by fi.file_import_time desc nulls last, fi.import_event_id desc
                                       limit 1)
-                           end
+                           end,
+                           $2
                     from activity_timepoint_file atf
                     join file f on f.file_id = atf.file_id
                     where atf.activity_timepoint_id = $2
@@ -5404,8 +5435,9 @@ async def create_recordset_release(
     """
 
     q_copy_files = """
-        insert into recordset_release_file (recordset_release_id, file_id, file_name)
-        select $1, file_id, file_name
+        insert into recordset_release_file
+            (recordset_release_id, file_id, file_name, import_event_id, activity_timepoint_id)
+        select $1, file_id, file_name, import_event_id, activity_timepoint_id
         from recordset_draft_file
         where recordset_draft_id = $2;
     """
