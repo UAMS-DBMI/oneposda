@@ -494,6 +494,10 @@ This step should not be needed if your data was imported through CTP",
         caption => "Create NIfTI Visual Review",
         action =>  "NiftiScheduleVisualReview",
       },
+      {
+        caption => "Remove NIfTI Extended Headers",
+        action =>  "NiftiRemoveExtendedHeaders",
+      },
    ],
     queries => [
       {
