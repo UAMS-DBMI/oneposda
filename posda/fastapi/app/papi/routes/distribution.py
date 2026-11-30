@@ -3380,6 +3380,7 @@ async def delete_recordset_draft(
 
     try:
         async with db.transaction() as conn:
+            await _refuse_if_draft_locked(conn, draft_id)
             before = await conn.fetchrow(q_draft_release, draft_id)
             if not before:
                 api_error("NOT_FOUND", "Draft not found", {"draft_id": draft_id}, 404)
@@ -3731,6 +3732,7 @@ async def add_recordset_draft_files(
 
     try:
         async with db.transaction() as conn:
+            await _refuse_if_draft_locked(conn, draft_id)
             import_names = {
                 r["file_id"]: r["import_name"]
                 for r in await conn.fetch(
@@ -3814,6 +3816,7 @@ async def remove_recordset_draft_files(
 
     try:
         async with db.transaction() as conn:
+            await _refuse_if_draft_locked(conn, draft_id)
             for rdf_id in payload.recordset_draft_file_ids:
                 record = await conn.fetch(remove_query, draft_id, rdf_id)
                 if record:
@@ -3822,6 +3825,8 @@ async def remove_recordset_draft_files(
                     not_found.append(rdf_id)
 
             count_record = await conn.fetch(count_query, draft_id)
+    except HTTPException:
+        raise
     except Exception as e:
         db_error(
             e,
@@ -3948,6 +3953,9 @@ async def add_recordset_draft_file_from_wp(
     db: Database = Depends()):
 
     _check_draft_add_args(mode, on_name_conflict)
+    # Before the download, so a refusal leaves no temp file behind.
+    async with db.transaction() as conn:
+        await _refuse_if_draft_locked(conn, draft_id)
     source_url, file_name, media = await _resolve_recordset_wp_download_file(draft_id, db)
 
     # Fetch the bytes to a temp file, hashing as we go -- mirrors importer's
@@ -4427,6 +4435,7 @@ async def apply_recordset_draft_series(
 
     try:
         async with db.transaction() as conn:
+            await _refuse_if_draft_locked(conn, draft_id)
             for entry in payload.entries:
                 if entry.action == "replace":
                     removed = await conn.fetch(
@@ -4797,6 +4806,7 @@ async def merge_recordset_draft_series(
 
     try:
         async with db.transaction() as conn:
+            await _refuse_if_draft_locked(conn, draft_id)
             # Capture the changed/new UID sets before any delete changes
             # membership. "Update matching" only touches series whose files
             # actually differ -- identical series are skipped, not re-added.
@@ -4888,6 +4898,7 @@ async def merge_release_into_draft(draft_id: int, payload: RecordsetDraftRelease
     _check_draft_add_args("add", payload.on_name_conflict)
     try:
         async with db.transaction() as conn:
+            await _refuse_if_draft_locked(conn, draft_id)
             missing = await conn.fetch(
                 """
                 select rrf.file_id, rrf.file_name from recordset_release_file rrf
@@ -4949,6 +4960,7 @@ async def replace_all_recordset_draft(
 
     try:
         async with db.transaction() as conn:
+            await _refuse_if_draft_locked(conn, draft_id)
             removed = await conn.fetch(
                 "delete from recordset_draft_file where recordset_draft_id = $1 returning recordset_draft_file_id",
                 draft_id,
@@ -5016,9 +5028,12 @@ async def remove_recordset_draft_series(
 
     try:
         async with db.transaction() as conn:
+            await _refuse_if_draft_locked(conn, draft_id)
             removed = await conn.fetch(_DELETE_DRAFT_SERIES_BY_UIDS, draft_id, payload.series_uids)
             current = (await conn.fetch(
                 "select count(*) as c from recordset_draft_file where recordset_draft_id = $1", draft_id))[0]["c"]
+    except HTTPException:
+        raise
     except Exception as e:
         db_error(e, operation="removing series from recordset draft", context={"draft_id": draft_id})
 
@@ -5430,6 +5445,7 @@ async def create_recordset_release(
 
     try:
         async with db.transaction() as conn:
+            await _refuse_if_draft_locked(conn, draft_id)
             # 1. Get recordset_id from draft
             draft_rows = await conn.fetch(q_get_recordset, draft_id)
             if not draft_rows:
