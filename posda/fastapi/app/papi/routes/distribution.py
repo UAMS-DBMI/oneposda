@@ -15,6 +15,13 @@ import os
 import re
 import secrets
 import tempfile
+from pathlib import Path
+import psycopg2
+import requests
+from posda import faspex
+from posda.background import launch as background_launch
+from posda.background.launch_cli import import_file as launch_import_file
+from posda.background.launch_cli import push_work as launch_push_work
 from .auth import logged_in_user, User
 from . import importer
 
@@ -3832,11 +3839,10 @@ async def remove_recordset_draft_files(
     )
 
 
-async def _resolve_recordset_wp_download_file(draft_id: int, db: Database):
-    """Walk draft -> recordset -> linked WP download object -> download_file
-    media -> source_url. Returns (source_url, file_name, media) -- the media
-    item itself, so a pull can record which attachment the file came from.
-    Raises api_error with a specific 4xx at whichever link is missing."""
+async def _get_recordset_wp_download(draft_id: int, db: Database) -> tuple[int, dict]:
+    """Walk draft -> recordset -> linked WP download object. Returns
+    (download_object_id, download). Raises api_error with a specific 4xx at
+    whichever link is missing."""
     draft = await db.fetch_one(
         "select recordset_id from recordset_draft where recordset_draft_id = $1",
         [draft_id],
@@ -3873,6 +3879,15 @@ async def _resolve_recordset_wp_download_file(draft_id: int, db: Database):
             {"wp_download_object_id": download_object_id},
             404,
         )
+    return download_object_id, download
+
+
+async def _resolve_recordset_wp_download_file(draft_id: int, db: Database):
+    """Walk draft -> recordset -> linked WP download object -> download_file
+    media -> source_url. Returns (source_url, file_name, media) -- the media
+    item itself, so a pull can record which attachment the file came from.
+    Raises api_error with a specific 4xx at whichever link is missing."""
+    download_object_id, download = await _get_recordset_wp_download(draft_id, db)
 
     media_id = (download.get("download_file") or {}).get("ID")
     if not media_id:
@@ -4027,6 +4042,245 @@ async def add_recordset_draft_file_from_wp(
             "current_count": count_record[0]["current_count"] if count_record else 0,
         }
     )
+
+
+# --- Aspera (Faspex) package import ---
+#
+# A package is imported in place into a draft by the ImportAsperaPackageToDraft
+# background operation (posdatools). Starting it locks the draft
+# (recordset_draft.locked_by_invocation_id); the job clears the lock when it
+# ends, and a lock whose job has finished, failed or crashed counts as stale
+# and is cleared by the next check.
+
+ASPERA_IMPORT_OPERATION = "ImportAsperaPackageToDraft"
+# The folder name is passed on the job's shell command line inside "...".
+_UNSAFE_COMMAND_CHARS = set('"$`\\')
+
+
+class AsperaPackageSource(BaseModel):
+    # Exactly one: a Faspex public link, a folder under /nas/faspex, or the
+    # link on the recordset's WordPress download.
+    link: Optional[str] = None
+    folder: Optional[str] = None
+    from_wp: bool = False
+
+
+_DRAFT_LOCK_Q = """
+    select d.locked_by_invocation_id,
+           exists (select 1 from work w
+                   where w.subprocess_invocation_id = d.locked_by_invocation_id
+                     and (w.finished or w.failed))
+           or exists (select 1 from background_subprocess bs
+                      where bs.subprocess_invocation_id = d.locked_by_invocation_id
+                        and (bs.when_script_ended is not null or bs.crash is not null))
+           as stale
+    from recordset_draft d
+    where d.recordset_draft_id = $1
+"""
+
+
+async def _active_draft_lock(conn, draft_id: int) -> Optional[int]:
+    """The invocation holding the draft's lock, or None. A stale lock (its job
+    finished, failed or crashed) is cleared here."""
+    row = await conn.fetchrow(_DRAFT_LOCK_Q, draft_id)
+    if row is None or row["locked_by_invocation_id"] is None:
+        return None
+    if row["stale"]:
+        await conn.execute(
+            "update recordset_draft set locked_by_invocation_id = null "
+            "where recordset_draft_id = $1 and locked_by_invocation_id = $2",
+            draft_id, row["locked_by_invocation_id"],
+        )
+        return None
+    return row["locked_by_invocation_id"]
+
+
+async def _refuse_if_draft_locked(conn, draft_id: int) -> None:
+    holder = await _active_draft_lock(conn, draft_id)
+    if holder is not None:
+        api_error(
+            "DRAFT_LOCKED",
+            "A background import is changing this draft; try again when it finishes.",
+            {"draft_id": draft_id, "subprocess_invocation_id": holder},
+            409,
+        )
+
+
+async def _recordset_wp_aspera_link(draft_id: int, db: Database) -> str:
+    download_object_id, download = await _get_recordset_wp_download(draft_id, db)
+    link = download.get("download_url")
+    if not link:
+        api_error(
+            "NO_LINK",
+            "The linked download object has no download_url.",
+            {"wp_download_object_id": download_object_id},
+            422,
+        )
+    return link
+
+
+def _package_folder_path(folder: str) -> Path:
+    path = faspex.PACKAGES_ROOT / folder
+    if (Path(folder).name != folder
+            or not folder.endswith(faspex.PACKAGE_FOLDER_SUFFIX)
+            or not path.is_dir()):
+        api_error("NOT_FOUND", "No such Aspera package folder", {"folder": folder}, 404)
+    return path
+
+
+async def _resolve_aspera_package(
+        draft_id: int, source: AsperaPackageSource, db: Database) -> Path:
+    if sum([bool(source.link), bool(source.folder), source.from_wp]) != 1:
+        api_error(
+            "VALIDATION_ERROR",
+            "Give exactly one of link, folder or from_wp",
+            source.model_dump(),
+            422,
+        )
+    if source.folder:
+        path = await asyncio.to_thread(_package_folder_path, source.folder)
+    else:
+        link = source.link or await _recordset_wp_aspera_link(draft_id, db)
+        try:
+            path = await asyncio.to_thread(faspex.resolve_public_link, link)
+        except (faspex.FaspexError, requests.RequestException, OSError) as e:
+            api_error("ASPERA_LINK", str(e), {"link": link}, 422)
+    if _UNSAFE_COMMAND_CHARS & set(path.name):
+        api_error(
+            "VALIDATION_ERROR",
+            "The package folder name has characters the import job can't take",
+            {"folder": path.name},
+            422,
+        )
+    return path
+
+
+def _launch_aspera_import(draft_id: int, folder: str, username: str) -> int:
+    """Queue the import job; return its subprocess_invocation_id. Uses its own
+    connection: posda.database shares one per process across threads, and
+    launch toggles autocommit and commits on it."""
+    conn = psycopg2.connect(dbname="posda_files")
+    conn.autocommit = True  # launch() expects posda.database's autocommit mode
+    try:
+        operation = background_launch.load_operation(conn, ASPERA_IMPORT_OPERATION)
+        background_launch.check_launchable(operation)
+        params = background_launch.resolve_parameters(
+            operation,
+            {"draft_id": str(draft_id), "package_folder": folder, "notify": username},
+        )
+        plan = background_launch.LaunchPlan(
+            operation=operation, params=params, input_lines=[], user=username)
+        result = background_launch.launch(
+            conn, plan, import_file=launch_import_file, push_work=launch_push_work)
+        return result.subprocess_invocation_id
+    finally:
+        conn.close()
+
+
+@router.get("/recordsets/drafts/aspera/packages")
+# The Aspera package folders under /nas/faspex, for the "pick a folder" source.
+async def list_aspera_packages():
+    names = await asyncio.to_thread(os.listdir, faspex.PACKAGES_ROOT)
+    packages = []
+    for name in sorted(names):
+        if not name.endswith(faspex.PACKAGE_FOLDER_SUFFIX):
+            continue
+        title, _, package_uuid = name.removesuffix(
+            faspex.PACKAGE_FOLDER_SUFFIX).rpartition(" - ")
+        packages.append({"folder": name, "title": title, "package_uuid": package_uuid})
+    return list_response(packages)
+
+
+@router.get("/recordsets/drafts/{draft_id}/files/from-aspera/preview")
+# What an import would add: the package folder and each file's in-package name
+# and path (a stub's target under /nas). Imports nothing.
+async def preview_recordset_draft_files_from_aspera(
+        draft_id: int,
+        link: Optional[str] = Query(default=None),
+        folder: Optional[str] = Query(default=None),
+        from_wp: bool = Query(default=False),
+        db: Database = Depends()):
+
+    source = AsperaPackageSource(link=link, folder=folder, from_wp=from_wp)
+    path = await _resolve_aspera_package(draft_id, source, db)
+    try:
+        files = await asyncio.to_thread(lambda: list(faspex.package_files(path)))
+    except (faspex.FaspexError, OSError) as e:
+        api_error("ASPERA_PACKAGE", str(e), {"folder": path.name}, 422)
+    return item_response({
+        "folder": path.name,
+        "file_count": len(files),
+        "files": [
+            {"file_name": name, "path": str(p), "is_stub": not p.is_relative_to(path)}
+            for name, p in files
+        ],
+    })
+
+
+@router.post("/recordsets/drafts/{draft_id}/files/from-aspera")
+# Start importing an Aspera package into the draft: lock it and queue the job.
+async def start_recordset_draft_import_from_aspera(
+        draft_id: int,
+        payload: AsperaPackageSource,
+        current_user: User = logged_in_user,
+        db: Database = Depends()):
+
+    path = await _resolve_aspera_package(draft_id, payload, db)
+    async with db.transaction() as conn:
+        # Holding the row serializes concurrent starts; a job that ends before
+        # this commits waits here to clear its lock.
+        draft = await conn.fetchrow(
+            "select recordset_draft_id from recordset_draft "
+            "where recordset_draft_id = $1 for update",
+            draft_id,
+        )
+        if not draft:
+            api_error("NOT_FOUND", "Recordset draft not found", {"draft_id": draft_id}, 404)
+        await _refuse_if_draft_locked(conn, draft_id)
+        try:
+            invocation_id = await asyncio.to_thread(
+                _launch_aspera_import, draft_id, path.name, current_user.username)
+        except background_launch.LaunchError as e:
+            api_error("LAUNCH_FAILED", str(e), {"operation": ASPERA_IMPORT_OPERATION}, 500)
+        await conn.execute(
+            "update recordset_draft set locked_by_invocation_id = $1 "
+            "where recordset_draft_id = $2",
+            invocation_id, draft_id,
+        )
+    return item_response({
+        "draft_id": draft_id,
+        "folder": path.name,
+        "subprocess_invocation_id": invocation_id,
+    })
+
+
+@router.get("/recordsets/drafts/{draft_id}/import-status")
+# Whether a background import holds the draft, and how its job is doing.
+async def get_recordset_draft_import_status(draft_id: int, db: Database = Depends()):
+    async with db.transaction() as conn:
+        if not await conn.fetchval(
+                "select 1 from recordset_draft where recordset_draft_id = $1", draft_id):
+            api_error("NOT_FOUND", "Recordset draft not found", {"draft_id": draft_id}, 404)
+        holder = await _active_draft_lock(conn, draft_id)
+        job = None
+        if holder is not None:
+            job = await conn.fetchrow(
+                """
+                select si.subprocess_invocation_id, si.when_invoked,
+                       w.status, w.running, w.finished, w.failed,
+                       bs.when_script_started, bs.when_script_ended, bs.crash
+                from subprocess_invocation si
+                left join work w using (subprocess_invocation_id)
+                left join background_subprocess bs using (subprocess_invocation_id)
+                where si.subprocess_invocation_id = $1
+                """,
+                holder,
+            )
+    return item_response({
+        "draft_id": draft_id,
+        "locked": holder is not None,
+        "job": dict(job) if job else None,
+    })
 
 
 class DraftDiffResponse(BaseModel):
