@@ -15,6 +15,16 @@ about="""\
 This script detects nifti files in an activity and parses them into the File Nifti Table.
 """
 
+# Lowercase prefixes of file types worth trying to parse as nifti. Ingest
+# records libmagic output (e.g. "NIfTI-1 neuroimaging data, ...") while this
+# script records "Nifti Image", so the comparison must ignore case.
+NIFTI_CANDIDATE_TYPE_PREFIXES = ("nifti", "gzip", "data")
+
+def might_be_nifti(file_type: str | None) -> bool:
+    if file_type is None:  # ingest hasn't typed the file yet
+        return False
+    return file_type.lower().startswith(NIFTI_CANDIDATE_TYPE_PREFIXES)
+
 def set_insert_parms(nifti, file_id):
     return [file_id, *file_nifti_column_values(nifti)]
 
@@ -68,16 +78,9 @@ def main(args):
 
         nifti = None
 
-        types_to_parse = [
-            "Nifti",
-            "gzip",
-            "data"
-        ]
-
         try:
-            for t in types_to_parse:
-                if file_type.startswith(t):
-                    nifti = NiftiParser(file_path)
+            if might_be_nifti(file_type):
+                nifti = NiftiParser(file_path)
         except InvalidNiftiHeaderError as e:
             print(f"Type matched, but was not a nifti: {file_id=} {file_path=}")
             print(e)
