@@ -273,6 +273,7 @@ async def import_file_in_place(
     import_event_id: int = None,
     skip_processing: bool = False,
     digest: str = None,
+    file_name: str = None,
     db: Database = Depends(),
 ):
     root_map = await get_root_map(db)
@@ -309,7 +310,9 @@ async def import_file_in_place(
                     conn, "single-file in-place api import"
                 )
 
-            await create_file_import(file_id, int(import_event_id), localpath, conn)
+            await create_file_import(
+                file_id, int(import_event_id), file_name or localpath, conn
+            )
 
             return {
                 "status": "success",
