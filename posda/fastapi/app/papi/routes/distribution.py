@@ -6702,6 +6702,69 @@ async def generate_idc_dataset_manifest(transfer_id: int, db: Database = Depends
     })
 
 
+async def _imaging_collection_short_name(transfer_id: int, db: Database) -> Optional[str]:
+    """A collection's WordPress short title, for every row of its imaging
+    manifest; None for an analysis result, whose rows take each file's group 13
+    Project Name. The same value the dataset manifest emits as
+    dataset_short_name, so the two cannot disagree."""
+    dataset = await db.fetch_one(
+        """
+        select d.dataset_id, dt.dataset_type_name
+        from dataset_release_transfer drt
+        join dataset_release dr using (dataset_release_id)
+        join dataset d          on d.dataset_id = dr.dataset_id
+        join dataset_type dt    on dt.dataset_type_id = d.dataset_type_id
+        where drt.dataset_release_transfer_id = $1
+        """,
+        [transfer_id],
+    )
+    if not dataset:
+        api_error("NOT_FOUND", "Transfer not found", {"transfer_id": transfer_id}, 404)
+    if dataset["dataset_type_name"] != "Collection":
+        return None
+
+    dataset_id = dataset["dataset_id"]
+    wp_map = await db.fetch_one(
+        """
+        select wp_object_id
+        from wp_object_map
+        where posda_object_type = 'dataset' and posda_object_id = $1
+          and wp_object_type = 'collection'
+        limit 1
+        """,
+        [dataset_id],
+    )
+    if not wp_map:
+        api_error(
+            "VALIDATION_ERROR",
+            "No WordPress collection page is mapped to this dataset; the imaging "
+            "manifest takes collection_name from its short title",
+            {"dataset_id": dataset_id},
+            422,
+        )
+
+    wp_item = await wp_get(f"{wp_url('Collection')}/{wp_map['wp_object_id']}")
+    if wp_item is None:
+        api_error(
+            "NOT_FOUND",
+            f"WordPress collection {wp_map['wp_object_id']} not found",
+            {"dataset_id": dataset_id},
+            404,
+        )
+    short_title = wp_item.get("collection_short_title")
+    if isinstance(short_title, dict):
+        short_title = short_title.get("rendered")
+    short_title = str(short_title or "").strip()
+    if not short_title:
+        api_error(
+            "VALIDATION_ERROR",
+            f"WordPress collection {wp_map['wp_object_id']} has no short title",
+            {"dataset_id": dataset_id},
+            422,
+        )
+    return short_title
+
+
 @router.post("/transfers/{transfer_id}/idc/imaging-manifest/generate")
 async def generate_idc_imaging_manifest(transfer_id: int, db: Database = Depends()):
     # The hash chain (series -> study -> patient -> dataset) is computed over the
@@ -6788,11 +6851,13 @@ async def generate_idc_imaging_manifest(transfer_id: int, db: Database = Depends
                 fst.study_instance_uid,
                 fse.series_instance_uid,
                 fsc.sop_instance_uid,
-                -- The CTP Project Name, (0013,"CTP",10), per file: an analysis
-                -- result's DICOM carries the collection it points at. Files
+                -- $2 is a collection's own WordPress short title, on every row
+                -- whatever the files' group 13 tags say. For an analysis result
+                -- it is null, and each file's CTP Project Name,
+                -- (0013,"CTP",10), names the collection it points at. Files
                 -- without one are curated upstream, so emit null and report a
                 -- count rather than refuse.
-                nullif(btrim(c.project_name), '') AS collection_name
+                coalesce($2::text, nullif(btrim(c.project_name), '')) AS collection_name
             FROM transfer_recordset tr
             JOIN recordset_release rr   USING (recordset_release_id)
             JOIN recordset r            USING (recordset_id)
@@ -6856,8 +6921,10 @@ async def generate_idc_imaging_manifest(transfer_id: int, db: Database = Depends
         ORDER BY f.patient_id, f.study_instance_uid, f.series_instance_uid, f.sop_instance_uid
     """
 
+    collection_short_name = await _imaging_collection_short_name(transfer_id, db)
+
     try:
-        rows = await db.fetch(query, [transfer_id])
+        rows = await db.fetch(query, [transfer_id, collection_short_name])
     except Exception as e:
         db_error(e, operation="querying files for IDC imaging manifest", context={"transfer_id": transfer_id})
 
