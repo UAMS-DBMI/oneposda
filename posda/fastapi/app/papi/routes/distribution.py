@@ -790,14 +790,21 @@ DATASET_CYCLE_RECORDSETS_SQL = """\
             (select count(*)::int
                from recordset_draft_file f
               where f.recordset_draft_id = d.recordset_draft_id) as file_count,
-            exists (select 1 from recordset_draft_file f
-                    join file fl on fl.file_id = f.file_id
-                    where f.recordset_draft_id = d.recordset_draft_id
-                      and fl.is_dicom_file) as has_dicom,
-            exists (select 1 from recordset_draft_file f
-                    join file fl on fl.file_id = f.file_id
-                    where f.recordset_draft_id = d.recordset_draft_id
-                      and coalesce(fl.is_dicom_file, false) = false) as has_non_dicom
+            -- No DICOM and some non-DICOM: Verify then offers a non-DICOM
+            -- review. The case asks "any DICOM?" first, which a DICOM draft
+            -- answers at its first file. Asking "any non-DICOM?" of an
+            -- all-DICOM draft walked every file (2.8 s on 1M files).
+            case
+                when exists (select 1 from recordset_draft_file f
+                             join file fl on fl.file_id = f.file_id
+                             where f.recordset_draft_id = d.recordset_draft_id
+                               and fl.is_dicom_file)
+                then false
+                else exists (select 1 from recordset_draft_file f
+                             join file fl on fl.file_id = f.file_id
+                             where f.recordset_draft_id = d.recordset_draft_id
+                               and coalesce(fl.is_dicom_file, false) = false)
+            end as non_dicom_only
         from recordset_draft d
         where d.recordset_id in (select recordset_id from rs)
           and d.draft_status not in ('published', 'deleted')
@@ -993,8 +1000,7 @@ DATASET_CYCLE_RECORDSETS_SQL = """\
         od.draft_name,
         od.draft_status,
         od.file_count,
-        od.has_dicom,
-        od.has_non_dicom,
+        od.non_dicom_only,
         od.draft_release_id,
         lr.recordset_release_id,
         lr.release_number,
@@ -1064,8 +1070,7 @@ def build_cycle_recordset(row):
             "draft_name": row["draft_name"],
             "draft_status": row["draft_status"],
             "file_count": row["file_count"],
-            "has_dicom": row["has_dicom"],
-            "has_non_dicom": row["has_non_dicom"],
+            "non_dicom_only": row["non_dicom_only"],
             "recordset_release_id": row["draft_release_id"],
         } if row["recordset_draft_id"] is not None else None,
         # The draft the QC rollup was computed from -- the open draft while one
@@ -3494,6 +3499,81 @@ async def get_recordset_draft_files(
     return paged_response(records, total, page, limit)
 
 
+# One pass over a draft's or release's files. The files (a draft can hold a
+# million) are first collapsed to one row per file type + series, and every
+# count comes from those few thousand rows. Three separate queries each walked
+# all the files, and count(distinct) over a million UIDs sorted each time.
+# {file_table} / {id_column} are fixed by the callers, never user input.
+_FILE_SET_SUMMARY_SQL = """
+    with s as (
+        select
+            fl.file_type,
+            fl.is_dicom_file,
+            fse.file_id is not null           as has_series,
+            fse.modality,
+            fse.series_instance_uid,
+            fs.study_instance_uid,
+            fp.patient_id,
+            count(*)::int                     as file_count,
+            coalesce(sum(fl.size), 0)::bigint as size_bytes
+        from {file_table} x
+        join file fl using (file_id)
+        left join file_patient fp  on fp.file_id  = x.file_id and fl.is_dicom_file
+        left join file_study   fs  on fs.file_id  = x.file_id and fl.is_dicom_file
+        left join file_series  fse on fse.file_id = x.file_id and fl.is_dicom_file
+        where x.{id_column} = $1
+        group by 1, 2, 3, 4, 5, 6, 7
+    )
+    select
+        (select coalesce(json_agg(t order by t.file_count desc), '[]')
+         from (select coalesce(file_type, 'unknown') as file_type,
+                      sum(file_count)::int           as file_count,
+                      sum(size_bytes)::bigint        as total_size_bytes
+               from s group by file_type) t)                   as by_type,
+        (select count(distinct patient_id)::int
+         from s where is_dicom_file)                           as patient_count,
+        (select count(distinct study_instance_uid)::int
+         from s where is_dicom_file)                           as study_count,
+        (select count(distinct series_instance_uid)::int
+         from s where is_dicom_file)                           as series_count,
+        (select coalesce(json_agg(t order by t.series_count desc), '[]')
+         from (select coalesce(modality, 'unknown')            as modality,
+                      count(distinct series_instance_uid)::int as series_count,
+                      sum(file_count)::int                     as file_count
+               from s where is_dicom_file and has_series
+               group by modality) t)                           as by_modality
+"""
+
+
+async def _file_set_summary(
+    db: Database, file_table: str, id_column: str, owner_id: int
+) -> dict:
+    """Counts by file type and DICOM patient/study/series/modality, in the
+    shape both summary endpoints return (minus their own id field)."""
+    async with db.transaction() as conn:
+        # The planner overestimates the groups ~70x and picks a sort over
+        # 1M rows by seven text keys (8 s); a hash takes ~0.5 s and ~10 MB.
+        # Both settings end with this transaction.
+        await conn.execute("set local work_mem = '64MB'")
+        await conn.execute("set local enable_sort = off")
+        row = await conn.fetchrow(
+            _FILE_SET_SUMMARY_SQL.format(file_table=file_table, id_column=id_column),
+            owner_id,
+        )
+    by_type = json.loads(row["by_type"])
+    return {
+        "total_files":      sum(r["file_count"] for r in by_type),
+        "total_size_bytes": sum(r["total_size_bytes"] for r in by_type),
+        "by_file_type":     by_type,
+        "dicom": {
+            "patient_count": row["patient_count"],
+            "study_count":   row["study_count"],
+            "series_count":  row["series_count"],
+            "by_modality":   json.loads(row["by_modality"]),
+        },
+    }
+
+
 @router.get("/recordsets/drafts/{draft_id}/summary")
 async def get_recordset_draft_summary(
     draft_id: int,
@@ -3505,71 +3585,20 @@ async def get_recordset_draft_summary(
         where recordset_draft_id = $1
     """
 
-    q_by_type = """
-        select
-            coalesce(f.file_type, 'unknown') as file_type,
-            count(*)::int                     as file_count,
-            coalesce(sum(f.size), 0)::bigint  as total_size_bytes
-        from recordset_draft_file rdf
-        join file f using (file_id)
-        where rdf.recordset_draft_id = $1
-        group by f.file_type
-        order by file_count desc
-    """
-
-    q_dicom = """
-        select
-            count(distinct fp.patient_id)::int          as patient_count,
-            count(distinct fs.study_instance_uid)::int  as study_count,
-            count(distinct fse.series_instance_uid)::int as series_count
-        from recordset_draft_file rdf
-        join file f using (file_id)
-        left join file_patient  fp  using (file_id)
-        left join file_study    fs  using (file_id)
-        left join file_series   fse using (file_id)
-        where rdf.recordset_draft_id = $1
-          and f.is_dicom_file = true
-    """
-
-    q_modality = """
-        select
-            coalesce(fse.modality, 'unknown')            as modality,
-            count(distinct fse.series_instance_uid)::int as series_count,
-            count(*)::int                                as file_count
-        from recordset_draft_file rdf
-        join file f using (file_id)
-        join file_series fse using (file_id)
-        where rdf.recordset_draft_id = $1
-          and f.is_dicom_file = true
-        group by fse.modality
-        order by series_count desc
-    """
-
     try:
         draft = await db.fetch_one(q_check, [draft_id])
         if not draft:
             api_error("NOT_FOUND", "Recordset draft not found", {"draft_id": draft_id}, 404)
 
-        by_type   = await db.fetch(q_by_type,  [draft_id])
-        dicom     = await db.fetch_one(q_dicom, [draft_id])
-        modalities = await db.fetch(q_modality, [draft_id])
+        summary = await _file_set_summary(
+            db, "recordset_draft_file", "recordset_draft_id", draft_id
+        )
     except HTTPException:
         raise
     except Exception as e:
         db_error(e, operation="fetching draft summary", context={"draft_id": draft_id})
 
-    return item_response({
-        "draft_id":         draft_id,
-        "total_files":      sum(r["file_count"] for r in by_type),
-        "total_size_bytes": sum(r["total_size_bytes"] for r in by_type),
-        "by_file_type":     [dict(r) for r in by_type],
-        "dicom": {
-            "patient_count":  dicom["patient_count"],
-            "study_count":    dicom["study_count"],
-            "series_count":   dicom["series_count"],
-            "by_modality":    [dict(r) for r in modalities],
-        },
-    })
+    return item_response({"draft_id": draft_id, **summary})
 
 
 
@@ -5677,71 +5706,20 @@ async def get_recordset_release_summary(release_id: int, db: Database = Depends(
         where recordset_release_id = $1
     """
 
-    q_by_type = """
-        select
-            coalesce(f.file_type, 'unknown') as file_type,
-            count(*)::int                     as file_count,
-            coalesce(sum(f.size), 0)::bigint  as total_size_bytes
-        from recordset_release_file rrf
-        join file f using (file_id)
-        where rrf.recordset_release_id = $1
-        group by f.file_type
-        order by file_count desc
-    """
-
-    q_dicom = """
-        select
-            count(distinct fp.patient_id)::int           as patient_count,
-            count(distinct fs.study_instance_uid)::int   as study_count,
-            count(distinct fse.series_instance_uid)::int as series_count
-        from recordset_release_file rrf
-        join file f using (file_id)
-        left join file_patient  fp  using (file_id)
-        left join file_study    fs  using (file_id)
-        left join file_series   fse using (file_id)
-        where rrf.recordset_release_id = $1
-          and f.is_dicom_file = true
-    """
-
-    q_modality = """
-        select
-            coalesce(fse.modality, 'unknown')            as modality,
-            count(distinct fse.series_instance_uid)::int as series_count,
-            count(*)::int                                as file_count
-        from recordset_release_file rrf
-        join file f using (file_id)
-        join file_series fse using (file_id)
-        where rrf.recordset_release_id = $1
-          and f.is_dicom_file = true
-        group by fse.modality
-        order by series_count desc
-    """
-
     try:
         release = await db.fetch_one(q_check, [release_id])
         if not release:
             api_error("NOT_FOUND", "Recordset release not found", {"release_id": release_id}, 404)
 
-        by_type    = await db.fetch(q_by_type,   [release_id])
-        dicom      = await db.fetch_one(q_dicom,  [release_id])
-        modalities = await db.fetch(q_modality,   [release_id])
+        summary = await _file_set_summary(
+            db, "recordset_release_file", "recordset_release_id", release_id
+        )
     except HTTPException:
         raise
     except Exception as e:
         db_error(e, operation="fetching release summary", context={"release_id": release_id})
 
-    return item_response({
-        "release_id":       release_id,
-        "total_files":      sum(r["file_count"] for r in by_type),
-        "total_size_bytes": sum(r["total_size_bytes"] for r in by_type),
-        "by_file_type":     [dict(r) for r in by_type],
-        "dicom": {
-            "patient_count": dicom["patient_count"],
-            "study_count":   dicom["study_count"],
-            "series_count":  dicom["series_count"],
-            "by_modality":   [dict(r) for r in modalities],
-        },
-    })
+    return item_response({"release_id": release_id, **summary})
 
 
 #/papi/v1/distribution/recordsets/releases/{release_id}/diff/{other_release_id}
