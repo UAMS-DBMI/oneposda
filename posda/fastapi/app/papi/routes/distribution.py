@@ -3933,6 +3933,59 @@ async def _resolve_recordset_wp_download_file(draft_id: int, db: Database):
     return source_url, os.path.basename(source_url), media
 
 
+async def _download_wp_media(source_url: str) -> tuple[str, str, int]:
+    """Fetch a WordPress media file to a temp file, hashing as it goes --
+    mirrors importer's /import/file so a WP-sourced file imports and processes
+    identically. Returns (temp_path, md5, size); the caller hands the temp file
+    to importer.import_temp_file, which consumes it."""
+    fp = tempfile.NamedTemporaryFile(dir=importer.TEMP_STORAGE_PATH, delete=False)
+    m = hashlib.md5(usedforsecurity=False)
+    size = 0
+    try:
+        async with wp_client() as client:
+            async with client.stream("GET", source_url) as resp:
+                resp.raise_for_status()
+                async for chunk in resp.aiter_bytes():
+                    m.update(chunk)
+                    fp.write(chunk)
+                    size += len(chunk)
+        fp.close()
+    except httpx.HTTPStatusError as e:
+        fp.close()
+        os.unlink(fp.name)
+        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
+    except Exception:
+        fp.close()
+        os.unlink(fp.name)
+        raise
+    return fp.name, m.hexdigest(), size
+
+
+async def _record_file_is_media(conn, file_id: int, media: dict) -> None:
+    """Record that a Posda file *is* a WordPress attachment, so ensure_wp_media
+    reuses it instead of uploading a copy, and Disseminate's page check sees the
+    page as current. Posda is content-addressed, so file_id <-> media is
+    one-to-one; either side's stale mapping is cleared before writing it. In
+    the caller's transaction."""
+    await conn.execute(
+        """
+        delete from wp_object_map
+        where (posda_object_type = 'file' and posda_object_id = $1)
+           or (wp_object_type = 'media' and wp_object_id = $2)
+        """,
+        file_id, media["id"],
+    )
+    await conn.execute(
+        """
+        insert into wp_object_map
+            (posda_object_type, posda_object_id, wp_object_type, wp_object_id,
+             wp_edit_url, wp_view_url, when_synced)
+        values ('file', $1, 'media', $2, $3, $4, now())
+        """,
+        file_id, media["id"], wp_edit_url(media["id"]), media.get("link"),
+    )
+
+
 @router.get("/recordsets/drafts/{draft_id}/files/from-wp/preview")
 # The WP download's filename and whether the draft already holds that name --
 # sizes the "replace the same-name file" option before a pull.
@@ -3962,38 +4015,14 @@ async def add_recordset_draft_file_from_wp(
     async with db.transaction() as conn:
         await _refuse_if_draft_locked(conn, draft_id)
     source_url, file_name, media = await _resolve_recordset_wp_download_file(draft_id, db)
-
-    # Fetch the bytes to a temp file, hashing as we go -- mirrors importer's
-    # /import/file so a WP-sourced file imports and processes identically.
-    fp = tempfile.NamedTemporaryFile(dir=importer.TEMP_STORAGE_PATH, delete=False)
-    m = hashlib.md5(usedforsecurity=False)
-    size = 0
-    try:
-        async with wp_client() as client:
-            async with client.stream("GET", source_url) as resp:
-                resp.raise_for_status()
-                async for chunk in resp.aiter_bytes():
-                    m.update(chunk)
-                    fp.write(chunk)
-                    size += len(chunk)
-        fp.close()
-    except httpx.HTTPStatusError as e:
-        fp.close()
-        os.unlink(fp.name)
-        raise HTTPException(status_code=e.response.status_code, detail=e.response.text)
-    except Exception:
-        fp.close()
-        os.unlink(fp.name)
-        raise
-
-    digest = m.hexdigest()
+    temp_path, digest, size = await _download_wp_media(source_url)
 
     try:
         pool = db.get_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
                 created, file_id = await importer.import_temp_file(
-                    fp.name,
+                    temp_path,
                     digest,
                     size,
                     conn,
@@ -4001,29 +4030,7 @@ async def add_recordset_draft_file_from_wp(
                     import_comment="recordset draft WP import",
                     origin=source_url,
                 )
-
-                # Record that this file *is* that attachment, so a WordPress
-                # transfer of the unchanged file reuses it (ensure_wp_media
-                # dedups through this map) instead of uploading a copy. Posda
-                # is content-addressed, so file_id <-> media is one-to-one;
-                # clear either side's stale mapping before writing it.
-                await conn.execute(
-                    """
-                    delete from wp_object_map
-                    where (posda_object_type = 'file' and posda_object_id = $1)
-                       or (wp_object_type = 'media' and wp_object_id = $2)
-                    """,
-                    file_id, media["id"],
-                )
-                await conn.execute(
-                    """
-                    insert into wp_object_map
-                        (posda_object_type, posda_object_id, wp_object_type, wp_object_id,
-                         wp_edit_url, wp_view_url, when_synced)
-                    values ('file', $1, 'media', $2, $3, $4, now())
-                    """,
-                    file_id, media["id"], wp_edit_url(media["id"]), media.get("link"),
-                )
+                await _record_file_is_media(conn, file_id, media)
 
                 removed = await _empty_draft(conn, draft_id) if mode == "replace_all" else 0
                 to_insert, replaced, skipped_names = await _plan_non_dicom_names(
@@ -6501,6 +6508,12 @@ async def store_manifest(
 
     Returns (file_id, downloadable_file row)."""
     _created, file_id = await importer.import_bytes(data, conn, file_name, import_comment)
+    return file_id, await _ensure_downloadable(conn, file_id, mime_type)
+
+
+async def _ensure_downloadable(conn, file_id: int, mime_type: str):
+    """The file's downloadable_file row (its download link), made if missing.
+    In the caller's transaction. Returns the row."""
     rows = await conn.fetch(
         "select downloadable_file_id, security_hash from downloadable_file where file_id = $1 limit 1",
         file_id,
@@ -6514,7 +6527,7 @@ async def store_manifest(
             """,
             file_id, secrets.token_hex(16), mime_type,
         )
-    return file_id, rows[0]
+    return rows[0]
 
 
 @router.post("/transfers/{transfer_id}/idc/dataset-manifest/generate")
@@ -8207,6 +8220,149 @@ async def update_transfer_recordset_wp_page(
         transfer_id, correction, f"updated the page for '{result['recordset_name']}'", current_user, db
     )
     return item_response(result)
+
+
+@router.post("/transfers/{transfer_id}/recordsets/{recordset_release_id}/download-file/from-wp")
+# The reverse of Disseminate: take the file the recordset's WordPress download
+# page already carries (a retriever manifest, or a WordPress data file) and
+# make it this transfer's download_file_id, so the page reads as current and
+# the next cycle reuses the attachment. For releases recorded after the fact,
+# whose pages were set up before the Release Module.
+#
+# Only reads WordPress. Not a correction on a live release: what shipped and
+# what the page shows are unchanged; Posda just records what the page holds.
+async def pull_transfer_recordset_download_file_from_wp(
+    transfer_id: int,
+    recordset_release_id: int,
+    db: Database = Depends()):
+
+    rows = await db.fetch(
+        """
+        select td.destination_abbr, r.recordset_id, r.recordset_name,
+               tr.download_file_id,
+               m.wp_object_id as download_post_id,
+               (select array_agg(rrf.file_id) from recordset_release_file rrf
+                where rrf.recordset_release_id = tr.recordset_release_id) as release_file_ids
+        from transfer_recordset tr
+        join dataset_release_transfer drt using (dataset_release_transfer_id)
+        join transfer_destination td using (destination_id)
+        join recordset_release rr on rr.recordset_release_id = tr.recordset_release_id
+        join recordset r on r.recordset_id = rr.recordset_id
+        left join wp_object_map m
+               on m.posda_object_type = 'recordset'
+              and m.posda_object_id = r.recordset_id
+              and m.wp_object_type = 'download'
+        where tr.dataset_release_transfer_id = $1
+          and tr.recordset_release_id = $2
+        """,
+        [transfer_id, recordset_release_id],
+    )
+    if not rows:
+        api_error("NOT_FOUND", "Transfer recordset not found",
+                  {"transfer_id": transfer_id, "recordset_release_id": recordset_release_id}, 404)
+    row = rows[0]
+    if row["destination_abbr"] == "asp":
+        api_error(
+            "VALIDATION_ERROR",
+            "Aspera downloads link a Faspex package, not a file -- there is no file to pull.",
+            {"transfer_id": transfer_id, "destination_abbr": "asp"},
+            422,
+        )
+    if row["download_post_id"] is None:
+        api_error(
+            "VALIDATION_ERROR",
+            f"'{row['recordset_name']}' has no WordPress download page -- link it in Setup first.",
+            {"recordset_id": row["recordset_id"]},
+            422,
+        )
+
+    try:
+        post = await wp_get(f"{wp_url('Download')}/{row['download_post_id']}")
+    except Exception as e:
+        api_error("WP_ERROR", f"Could not read the WordPress download page: {type(e).__name__}: {e}", {}, 500)
+    if post is None:
+        api_error(
+            "NOT_FOUND",
+            f"The WordPress download page (id={row['download_post_id']}) no longer exists.",
+            {"recordset_id": row["recordset_id"]},
+            404,
+        )
+    current = post.get("download_file")
+    media_id = current.get("ID") if isinstance(current, dict) else current
+    if media_id in (None, "", False):
+        api_error(
+            "NO_FILE",
+            f"'{row['recordset_name']}''s download page has no download_file attached.",
+            {"download_post_id": row["download_post_id"]},
+            422,
+        )
+    try:
+        media = await wp_get(f"{wp_url('Media')}/{media_id}")
+    except Exception as e:
+        api_error("WP_ERROR", f"Could not read the WordPress media item: {type(e).__name__}: {e}", {}, 500)
+    if media is None or not media.get("source_url"):
+        api_error(
+            "NOT_FOUND",
+            f"The download's media item (id={media_id}) is missing or has no source_url.",
+            {"media_id": media_id},
+            404,
+        )
+
+    source_url = media["source_url"]
+    file_name = os.path.basename(source_url)
+    temp_path, digest, size = await _download_wp_media(source_url)
+
+    try:
+        pool = db.get_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                created, file_id = await importer.import_temp_file(
+                    temp_path, digest, size, conn, file_name,
+                    import_comment="transfer download file from WP",
+                    origin=source_url,
+                )
+                # A WordPress data file is the release's file itself: refuse a
+                # page that carries something else rather than record it.
+                if row["destination_abbr"] == "wp" and file_id not in (row["release_file_ids"] or []):
+                    api_error(
+                        "CONFLICT",
+                        f"'{row['recordset_name']}''s download page carries a file that isn't "
+                        "in this recordset release.",
+                        {"recordset_id": row["recordset_id"], "file_id": file_id},
+                        409,
+                    )
+                await _record_file_is_media(conn, file_id, media)
+                if row["destination_abbr"] != "wp":
+                    # A manifest gets the download link a generated one has.
+                    await _ensure_downloadable(
+                        conn, file_id, media.get("mime_type") or "application/octet-stream")
+                await conn.execute(
+                    """
+                    update transfer_recordset set download_file_id = $1
+                    where dataset_release_transfer_id = $2 and recordset_release_id = $3
+                    """,
+                    file_id, transfer_id, recordset_release_id,
+                )
+    except HTTPException:
+        raise
+    except Exception as e:
+        db_error(
+            e,
+            operation="pulling the WordPress download file into the transfer",
+            context={"transfer_id": transfer_id, "recordset_release_id": recordset_release_id},
+        )
+
+    return item_response({
+        "recordset_id": row["recordset_id"],
+        "recordset_name": row["recordset_name"],
+        "destination_abbr": row["destination_abbr"],
+        "file_id": file_id,
+        "file_name": file_name,
+        "wp_media_id": media["id"],
+        "created": created,
+        # False when the transfer already pointed at this file.
+        "changed": row["download_file_id"] != file_id,
+    })
 
 
 @router.get("/datasets/releases/{release_id}/wp/pages")
