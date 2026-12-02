@@ -3,14 +3,17 @@
 Ported from generate_tcia_croissant.py in kirbyju/tcia-croissant-odrl (the
 "download summary" format the TCIA Data Retriever reads). Only the
 document-building logic is kept; the script's SQLite snapshot, DataCite
-lookup, ZIP/index output and provenance block are dropped.
+lookup and ZIP/index output are dropped, and the provenance block has no
+link to the file itself (its URL is only known after WordPress uploads it).
 
 Pure functions, no I/O. The caller reads WordPress and the release and passes:
   - the collection / analysis-result page, as format_collection /
     format_analysis_result return it;
   - its download pages, as format_download returns them, each with the media
     URLs resolved into `download_file_url` and `download_metadata_url`;
-  - for an analysis result, the source collection's download pages, likewise;
+  - for an analysis result, the source collection's download pages, likewise,
+    and its source collection pages (its `related_collections`), as
+    format_collection returns them;
   - the release's number and dates.
 
 The TCIA Data Retriever decides what to do with each download from the text of
@@ -384,6 +387,8 @@ def search_system(download: dict[str, Any]) -> str:
         return "PathDB"
     if "nbia.cancerimagingarchive.net" in text:
         return "NBIA Search"
+    if "imaging.datacommons.cancer.gov" in text:
+        return "Imaging Data Commons (IDC)"
     if "clinical.datacommons.cancer.gov" in text:
         return "Clinical Translational Data Commons (CTDC)"
     if "general.datacommons.cancer.gov" in text:
@@ -403,8 +408,13 @@ def content_size(download: dict[str, Any]) -> str:
 def file_name_from_url(url: str, fallback: str) -> str:
     if not url:
         return fallback
+    # Decode only the path's last segment -- never the query string, and never
+    # a path smuggled in through percent-encoded separators.
     path = urllib.parse.urlparse(url).path
-    return urllib.parse.unquote(PurePosixPath(path).name) or fallback
+    name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r"[\x00-\x1f]", "_", name)
+    return name if name and name not in {".", ".."} else fallback
 
 
 _FORMATS_BY_SUFFIX = {
@@ -478,7 +488,8 @@ def file_object(
     item: dict[str, Any] = {
         "@type": "cr:FileObject",
         "@id": file_id,
-        "name": download["title"] or file_name_from_url(download["url"], fallback_name),
+        # The file's own name; the download's title goes in description.
+        "name": file_name_from_url(download["url"], fallback_name),
         "contentUrl": download["url"],
         "encodingFormat": encoding_formats(download["url"], download["file_types"]),
         "conditionsOfAccess": conditions_of_access(download["access_level"]),
@@ -486,14 +497,17 @@ def file_object(
             download["access_level"], download["license_label"], download["license_url"]
         ),
     }
-    add_if_present(item, "description", download["description"])
+    add_if_present(item, "description", download["description"] or download["title"])
     if download_artifact_role(download) == "data file":
         add_if_present(item, "contentSize", content_size(download))
     add_if_present(
         item, "license", download["license_url"] or download["license_label"]
     )
     add_if_present(item, "dateModified", download["date_updated"])
-    add_if_present(item, "additionalProperty", _download_properties(download))
+    properties = present(property_value("TCIA download title", download["title"]))
+    add_if_present(
+        item, "additionalProperty", properties + _download_properties(download)
+    )
     return item
 
 
@@ -759,12 +773,27 @@ def _download_entries(
     return distribution, recordsets
 
 
+def source_collection_ref(collection: dict[str, Any]) -> dict[str, Any]:
+    """A source collection, identified by its DOI when it has one."""
+    ref: dict[str, Any] = {
+        "@type": "Dataset",
+        "name": clean_text(page_field(collection, "collection", "short_title"))
+        or clean_text(collection.get("title")),
+    }
+    doi = doi_url(clean_text(page_field(collection, "collection", "doi")))
+    if doi:
+        ref["@id"] = doi
+        ref["identifier"] = doi
+    add_if_present(ref, "url", clean_text(collection.get("view_url")))
+    return ref
+
+
 def _source_entries(
-    page: dict[str, Any], source_downloads: list[dict[str, Any]], short_title: str
+    source_collections: list[dict[str, Any]],
+    source_downloads: list[dict[str, Any]],
+    short_title: str,
 ) -> list[dict[str, Any]]:
-    entries: list[dict[str, Any]] = [
-        {"@type": "Dataset", "name": name} for name in as_list(page.get("collections"))
-    ]
+    entries = [source_collection_ref(c) for c in source_collections]
     for index, download in enumerate(source_downloads):
         base = slugify(download["id"], f"source-image-access-{index + 1}")
         entries.append(
@@ -777,17 +806,53 @@ def _source_entries(
     return entries
 
 
+METADATA_GENERATION_ID = "#metadata-generation"
+
+
+def add_metadata_provenance(doc: dict[str, Any]) -> None:
+    """Describes how this file was made, separately from the data. No @id or
+    url: the file's own URL is only known after it is uploaded. The activity's
+    id is relative, so it resolves to wherever the file is published."""
+    doc["@context"]["prov"] = "http://www.w3.org/ns/prov#"
+    for record_set in doc["recordSet"]:
+        record_set["prov:wasGeneratedBy"] = {"@id": METADATA_GENERATION_ID}
+    source = {
+        "@id": doc["url"],
+        "@type": "prov:Entity",
+        "description": "TCIA WordPress page, read when this file was generated.",
+    }
+    doc["subjectOf"] = {
+        "@type": ["sc:CreativeWork", "prov:Entity"],
+        "name": f"{doc['alternateName'] or doc['name']} Croissant metadata",
+        "encodingFormat": "application/ld+json",
+        "prov:wasDerivedFrom": [source],
+        "prov:wasGeneratedBy": {
+            "@id": METADATA_GENERATION_ID,
+            "@type": "prov:Activity",
+            "name": "TCIA Croissant metadata generation",
+            "description": (
+                "Projection of the TCIA WordPress pages for this dataset release "
+                "into Croissant. This activity does not describe acquisition or "
+                "annotation of the original research data."
+            ),
+            "prov:used": [{"@id": doc["url"]}],
+        },
+    }
+
+
 def build_croissant(
     page: dict[str, Any],
     page_type: str,
     downloads: list[dict[str, Any]],
     release: ReleaseInfo,
     source_downloads: list[dict[str, Any]] | None = None,
+    source_collections: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Builds the Croissant document for one dataset release.
 
     page_type is the wp_object_type of the dataset's page: "collection" or
-    "analysis_result". source_downloads only applies to an analysis result."""
+    "analysis_result". source_downloads and source_collections only apply to an
+    analysis result."""
     if page_type not in PAGE_TYPES:
         raise ValueError(f"Unsupported page type: {page_type}")
 
@@ -825,7 +890,11 @@ def build_croissant(
         "recordSet": recordsets,
     }
     if page_type == "analysis_result":
-        add_if_present(doc, "isBasedOn", _source_entries(page, sources, short_title))
+        add_if_present(
+            doc,
+            "isBasedOn",
+            _source_entries(source_collections or [], sources, short_title),
+        )
     if doi:
         doc["sameAs"] = [doi_url(doi)]
     doc["identifier"] = present(
@@ -849,4 +918,5 @@ def build_croissant(
             "TCIA search systems", dedupe([search_system(d) for d in normalized])
         ),
     )
+    add_metadata_provenance(doc)
     return doc

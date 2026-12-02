@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from papi.util.croissant import ReleaseInfo, build_croissant
+from papi.util.croissant import ReleaseInfo, build_croissant, file_name_from_url
 
 RELEASE = ReleaseInfo(
     release_number=2,
@@ -146,13 +146,15 @@ def test_limited_download_is_controlled_and_dataset_mixed() -> None:
     assert properties(doc)["TCIA access level"] == "mixed"
 
 
-def test_analysis_result_lists_source_downloads_under_is_based_on() -> None:
+def test_analysis_result_lists_sources_under_is_based_on() -> None:
     page = {
         "view_url": "https://www.cancerimagingarchive.net/analysis-result/x/",
         "result_doi": "10.7937/abcd-1234",
         "result_title": "Segmentations",
         "result_short_title": "Segs",
-        "collections": ["Pseudo-Clone-Test"],
+        # A prose table in WordPress; must not become a source.
+        "collections": "Below is a list of the Collections used: <table>…</table>",
+        "related_collections": [55832],
     }
     doc = build_croissant(
         page,
@@ -160,13 +162,64 @@ def test_analysis_result_lists_source_downloads_under_is_based_on() -> None:
         [download_page(id=60001)],
         RELEASE,
         source_downloads=[download_page()],
+        source_collections=[collection_page()],
     )
 
-    names = [entry.get("name") for entry in doc["isBasedOn"]]
-    assert names[0] == "Pseudo-Clone-Test"
-    source = doc["isBasedOn"][1]
+    collection, source = doc["isBasedOn"]
+    assert collection == {
+        "@type": "Dataset",
+        "name": "Pseudo-Clone-Test",
+        "@id": "https://doi.org/10.7937/s17z-r072",
+        "identifier": "https://doi.org/10.7937/s17z-r072",
+        "url": "https://www.cancerimagingarchive.net/collection/pseudo/",
+    }
     assert source["@type"] == "DataDownload"
     assert source["@id"] == "source-image-access-55836"
+
+
+def test_file_object_named_by_file_with_title_as_description() -> None:
+    doc = build_croissant(collection_page(), "collection", [download_page()], RELEASE)
+
+    file_object = doc["distribution"][0]
+    assert file_object["name"] == "eval.tcia"
+    assert file_object["description"] == "Images - Evaluation dataset"
+    props = properties(file_object)
+    assert props["TCIA download title"] == "Images - Evaluation dataset"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://wp.example/up/a%20b.csv?x=1", "a b.csv"),
+        ("https://wp.example/up/..%2F..%2Fetc%2Fpasswd", "passwd"),
+        ("https://wp.example/up/..", "fallback"),
+        ("https://wp.example/up/bad%0Aname.csv", "bad_name.csv"),
+    ],
+)
+def test_file_name_from_url_takes_only_the_last_segment(
+    url: str, expected: str
+) -> None:
+    assert file_name_from_url(url, "fallback") == expected
+
+
+def test_idc_search_url_is_named() -> None:
+    idc = download_page(search_url="https://portal.imaging.datacommons.cancer.gov/x")
+    doc = build_croissant(collection_page(), "collection", [idc], RELEASE)
+
+    assert properties(doc["distribution"][0])["TCIA search system"] == (
+        "Imaging Data Commons (IDC)"
+    )
+
+
+def test_provenance_has_no_self_link() -> None:
+    doc = build_croissant(collection_page(), "collection", [download_page()], RELEASE)
+
+    provenance = doc["subjectOf"]
+    assert "@id" not in provenance and "url" not in provenance
+    assert provenance["prov:wasGeneratedBy"]["@id"] == "#metadata-generation"
+    assert provenance["prov:wasDerivedFrom"][0]["@id"] == doc["url"]
+    assert doc["recordSet"][0]["prov:wasGeneratedBy"] == {"@id": "#metadata-generation"}
+    assert "prov" in doc["@context"]
 
 
 def test_unknown_page_type_is_rejected() -> None:

@@ -30,7 +30,7 @@ from ..util.models import File, consistent
 from ..util.croissant import ReleaseInfo, build_croissant
 from ..util.wp import (
     wp_get, wp_get_paged, wp_patch, wp_url, wp_client, wp_upload_media, wp_edit_url,
-    format_citation, format_download, format_license, WP_TYPE_MAP,
+    format_citation, format_collection, format_download, format_license, WP_TYPE_MAP,
 )
 
 IDC_TRANSFER_BUCKET = os.getenv("IDC_TRANSFER_BUCKET", "posda_submit")
@@ -8392,6 +8392,20 @@ async def wp_media_url(media_id) -> str:
     return (item or {}).get("source_url") or ""
 
 
+async def croissant_collection_page(post_id: int) -> dict:
+    """An analysis result's source collection page, formatted."""
+    post = await wp_get(f"{wp_url('Collection')}/{post_id}")
+    if post is None:
+        api_error(
+            "NOT_FOUND",
+            f"The source collection page (id={post_id}) listed on the analysis "
+            "result no longer exists.",
+            {"collection_post_id": post_id},
+            404,
+        )
+    return format_collection(post)
+
+
 async def croissant_download_page(post_id: int) -> dict:
     """A download page as the Croissant builder takes it: formatted, with the
     attached files' URLs resolved."""
@@ -8556,6 +8570,12 @@ async def generate_release_croissant(
             for post_id in (page.get("collection_downloads") or [])
             if page_type == "analysis_result"
         ]
+        # Its source collections, by post ID -- `collections` is a prose table.
+        source_collections = [
+            await croissant_collection_page(post_id)
+            for post_id in (page.get("related_collections") or [])
+            if page_type == "analysis_result"
+        ]
     except httpx.HTTPStatusError as e:
         api_error("WP_ERROR", f"WordPress rejected the read: {e.response.text}", {}, e.response.status_code)
     except httpx.HTTPError as e:
@@ -8574,6 +8594,7 @@ async def generate_release_croissant(
             ),
         ),
         source_downloads=source_downloads,
+        source_collections=source_collections,
     )
     # Deterministic bytes, so an unchanged document dedups to the same file and
     # the same attachment.
@@ -8620,6 +8641,7 @@ async def generate_release_croissant(
         "wp_object_id": release["wp_object_id"],
         "download_count": len(downloads),
         "source_download_count": len(source_downloads),
+        "source_collection_count": len(source_collections),
         # False/False is a success: the identical file was already uploaded and
         # already on the page.
         "uploaded": uploaded,
