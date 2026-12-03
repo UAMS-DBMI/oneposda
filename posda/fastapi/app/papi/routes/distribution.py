@@ -27,10 +27,11 @@ from . import importer
 
 from ..util import Database, asynczip, idc_bucket
 from ..util.models import File, consistent
-from ..util.croissant import ReleaseInfo, build_croissant
+from ..util.croissant import build_croissant
 from ..util.wp import (
     wp_get, wp_get_paged, wp_patch, wp_url, wp_client, wp_upload_media, wp_edit_url,
     format_citation, format_collection, format_download, format_license, WP_TYPE_MAP,
+    format_requirement, format_version,
 )
 
 IDC_TRANSFER_BUCKET = os.getenv("IDC_TRANSFER_BUCKET", "posda_submit")
@@ -8512,6 +8513,20 @@ async def croissant_collection_page(post_id: int) -> dict:
     return format_collection(post)
 
 
+async def croissant_linked_post(endpoint_key: str, post_id: int) -> dict:
+    """A citation or version post the dataset page links to."""
+    post = await wp_get(f"{wp_url(endpoint_key)}/{post_id}")
+    if post is None:
+        api_error(
+            "NOT_FOUND",
+            f"The {endpoint_key.lower()} post (id={post_id}) listed on the dataset "
+            "page no longer exists.",
+            {"post_id": post_id},
+            404,
+        )
+    return post
+
+
 async def croissant_download_page(post_id: int) -> dict:
     """A download page as the Croissant builder takes it: formatted, with the
     attached files' URLs resolved."""
@@ -8598,11 +8613,7 @@ async def generate_release_croissant(
 
     release_rows = await db.fetch(
         """
-        select dr.dataset_id, dr.release_number, dr.release_date, dr.release_status,
-               d.dataset_name,
-               (select first.release_date from dataset_release first
-                where first.dataset_id = dr.dataset_id and first.release_number = 1
-               ) as first_release_date,
+        select dr.dataset_id, dr.release_status, d.dataset_name,
                m.wp_object_type, m.wp_object_id
         from dataset_release dr
         join dataset d using (dataset_id)
@@ -8682,6 +8693,17 @@ async def generate_release_croissant(
             for post_id in (page.get("related_collections") or [])
             if page_type == "analysis_result"
         ]
+        citations = [
+            format_citation(await croissant_linked_post("Citation", post_id))
+            for post_id in page.get("citations") or []
+        ]
+        versions = [
+            format_version(await croissant_linked_post("Version", post_id))
+            for post_id in page.get("versions") or []
+        ]
+        requirements = [
+            format_requirement(r) for r in await wp_get_paged(wp_url("Requirement"))
+        ]
     except httpx.HTTPStatusError as e:
         api_error("WP_ERROR", f"WordPress rejected the read: {e.response.text}", {}, e.response.status_code)
     except httpx.HTTPError as e:
@@ -8691,14 +8713,9 @@ async def generate_release_croissant(
         page,
         page_type,
         downloads,
-        ReleaseInfo(
-            release_number=release["release_number"],
-            release_date=release["release_date"].date() if release["release_date"] else None,
-            first_release_date=(
-                release["first_release_date"].date()
-                if release["first_release_date"] else None
-            ),
-        ),
+        citations=citations,
+        versions=versions,
+        requirements=requirements,
         source_downloads=source_downloads,
         source_collections=source_collections,
     )

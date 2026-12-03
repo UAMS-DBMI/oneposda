@@ -1,17 +1,15 @@
 """Run from posda/fastapi/app:  pytest ../tests/test_croissant.py"""
 
-from datetime import date
 from typing import Any
 
 import pytest
 
-from papi.util.croissant import ReleaseInfo, build_croissant, file_name_from_url
+from papi.util.croissant import build_croissant, file_name_from_url
 
-RELEASE = ReleaseInfo(
-    release_number=2,
-    release_date=date(2026, 11, 20),
-    first_release_date=date(2025, 3, 1),
-)
+VERSIONS = [
+    {"version_number": "1", "version_date": "2025-03-01"},
+    {"version_number": "2", "version_date": "2025-09-14"},
+]
 
 MANIFEST_URL = "https://wp.example/wp-content/uploads/eval.tcia"
 
@@ -31,6 +29,8 @@ def collection_page() -> dict[str, Any]:
         "cancer_types": ["Various"],
         "program": ["MIDI"],
         "subjects": "21",
+        "version_number": "2",
+        "date_updated": "2026-11-20",
     }
 
 
@@ -69,7 +69,9 @@ def properties(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_dataset_fields_come_from_page_and_release() -> None:
-    doc = build_croissant(collection_page(), "collection", [download_page()], RELEASE)
+    doc = build_croissant(
+        collection_page(), "collection", [download_page()], versions=VERSIONS
+    )
 
     assert doc["@id"] == "https://doi.org/10.7937/s17z-r072"
     assert doc["conformsTo"] == "http://mlcommons.org/croissant/1.1"
@@ -83,7 +85,7 @@ def test_dataset_fields_come_from_page_and_release() -> None:
 
 
 def test_retriever_download_becomes_manifest_row() -> None:
-    doc = build_croissant(collection_page(), "collection", [download_page()], RELEASE)
+    doc = build_croissant(collection_page(), "collection", [download_page()])
 
     (file_object,) = doc["distribution"]
     assert file_object["@id"] == "file-55836"
@@ -108,7 +110,7 @@ def test_aspera_download_is_transfer_package() -> None:
         download_file_url="",
         download_url="https://faspex.example/public/package?context=x",
     )
-    doc = build_croissant(collection_page(), "collection", [aspera], RELEASE)
+    doc = build_croissant(collection_page(), "collection", [aspera])
 
     props = properties(doc["distribution"][0])
     assert props["TCIA download artifact role"] == "transfer package"
@@ -120,7 +122,7 @@ def test_download_url_used_when_no_file_attached() -> None:
         download_file_url="",
         download_url="https://wp.example/clinical.xlsx",
     )
-    doc = build_croissant(collection_page(), "collection", [direct], RELEASE)
+    doc = build_croissant(collection_page(), "collection", [direct])
 
     file_object = doc["distribution"][0]
     assert file_object["contentUrl"] == "https://wp.example/clinical.xlsx"
@@ -129,7 +131,7 @@ def test_download_url_used_when_no_file_attached() -> None:
 
 def test_download_without_url_has_recordset_but_no_file() -> None:
     empty = download_page(download_file_url="", download_url="")
-    doc = build_croissant(collection_page(), "collection", [empty], RELEASE)
+    doc = build_croissant(collection_page(), "collection", [empty])
 
     assert doc["distribution"] == []
     assert len(doc["recordSet"]) == 1
@@ -138,7 +140,7 @@ def test_download_without_url_has_recordset_but_no_file() -> None:
 def test_limited_download_is_controlled_and_dataset_mixed() -> None:
     limited = download_page(id=55838, download_access="Limited")
     doc = build_croissant(
-        collection_page(), "collection", [download_page(), limited], RELEASE
+        collection_page(), "collection", [download_page(), limited]
     )
 
     levels = [rs["data"][0][f"{rs['@id']}/access_level"] for rs in doc["recordSet"]]
@@ -160,7 +162,6 @@ def test_analysis_result_lists_sources_under_is_based_on() -> None:
         page,
         "analysis_result",
         [download_page(id=60001)],
-        RELEASE,
         source_downloads=[download_page()],
         source_collections=[collection_page()],
     )
@@ -178,7 +179,7 @@ def test_analysis_result_lists_sources_under_is_based_on() -> None:
 
 
 def test_file_object_named_by_file_with_title_as_description() -> None:
-    doc = build_croissant(collection_page(), "collection", [download_page()], RELEASE)
+    doc = build_croissant(collection_page(), "collection", [download_page()])
 
     file_object = doc["distribution"][0]
     assert file_object["name"] == "eval.tcia"
@@ -204,7 +205,7 @@ def test_file_name_from_url_takes_only_the_last_segment(
 
 def test_idc_search_url_is_named() -> None:
     idc = download_page(search_url="https://portal.imaging.datacommons.cancer.gov/x")
-    doc = build_croissant(collection_page(), "collection", [idc], RELEASE)
+    doc = build_croissant(collection_page(), "collection", [idc])
 
     assert properties(doc["distribution"][0])["TCIA search system"] == (
         "Imaging Data Commons (IDC)"
@@ -212,7 +213,7 @@ def test_idc_search_url_is_named() -> None:
 
 
 def test_provenance_has_no_self_link() -> None:
-    doc = build_croissant(collection_page(), "collection", [download_page()], RELEASE)
+    doc = build_croissant(collection_page(), "collection", [download_page()])
 
     provenance = doc["subjectOf"]
     assert "@id" not in provenance and "url" not in provenance
@@ -222,6 +223,69 @@ def test_provenance_has_no_self_link() -> None:
     assert "prov" in doc["@context"]
 
 
+CITATIONS = [
+    {
+        "tcia_citation_type": "Data Citation",
+        "tcia_citation_statement": "",
+        "tcia_citation_text": "<p>Hugo, G. D. (2016). <strong>Data</strong> (Version 2)</p>",
+        "tcia_citation_doi": "10.7937/K9/TCIA.2016.ELN8YGLE",
+    },
+    {
+        "tcia_citation_type": "Publication Citation",
+        "tcia_citation_statement": "",
+        "tcia_citation_text": "<p>Balik, S. (2013). Evaluation.</p>",
+        "tcia_citation_doi": "10.1016/j.ijrobp.2012.12.023",
+    },
+]
+
+
+def test_cite_as_is_the_data_citation_and_others_are_citations() -> None:
+    doc = build_croissant(
+        collection_page(), "collection", [download_page()], citations=CITATIONS
+    )
+
+    assert doc["citeAs"] == "Hugo, G. D. (2016). Data (Version 2)"
+    assert doc["citation"] == [
+        {
+            "@type": "CreativeWork",
+            "name": "Balik, S. (2013). Evaluation.",
+            "identifier": "10.1016/j.ijrobp.2012.12.023",
+            "url": "https://doi.org/10.1016/j.ijrobp.2012.12.023",
+        }
+    ]
+
+
+def test_dates_fall_back_to_date_updated_without_versions() -> None:
+    doc = build_croissant(collection_page(), "collection", [download_page()])
+
+    assert doc["datePublished"] == "2026-11-20"
+    assert doc["dateModified"] == "2026-11-20"
+
+
+REQUIREMENTS = [
+    {
+        "download_requirement_label": "IBM-Aspera-Connect plugin",
+        "requirement_text": "<p>Download requires the <a>IBM Aspera Connect</a></p>",
+    },
+    {
+        "download_requirement_label": "TCIA Data Retriever",
+        "requirement_text": "<p>Download requires the <a>TCIA Data Retriever</a></p>",
+    },
+]
+
+
+def test_requirement_text_comes_from_the_requirement_post() -> None:
+    doc = build_croissant(
+        collection_page(), "collection", [download_page()], requirements=REQUIREMENTS
+    )
+
+    props = properties(doc["distribution"][0])
+    assert props["TCIA download requirements"] == (
+        "Download requires the TCIA Data Retriever"
+    )
+    assert props["TCIA download artifact role"] == "manifest"
+
+
 def test_unknown_page_type_is_rejected() -> None:
     with pytest.raises(ValueError):
-        build_croissant(collection_page(), "download", [], RELEASE)
+        build_croissant(collection_page(), "download", [])

@@ -14,7 +14,13 @@ Pure functions, no I/O. The caller reads WordPress and the release and passes:
   - for an analysis result, the source collection's download pages, likewise,
     and its source collection pages (its `related_collections`), as
     format_collection returns them;
-  - the release's number and dates.
+  - the posts the page links to: its `citations` (format_citation), its
+    `versions` (format_version), and every download-requirement post
+    (format_requirement).
+
+Like the script's snapshot, every value comes from WordPress: version and
+dates from the page and its version posts, citeAs from its Data Citation, and
+the requirement text from the requirement post a download's dropdown names.
 
 The TCIA Data Retriever decides what to do with each download from the text of
 its requirements: "Data Retriever" -> expand the linked manifest, "Aspera" ->
@@ -24,8 +30,6 @@ skip, anything else with a URL -> download directly.
 import html
 import re
 import urllib.parse
-from dataclasses import dataclass
-from datetime import date
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from typing import Any
@@ -41,15 +45,6 @@ TCIA_CONTROLLED_ACCESS_POLICY_URL = (
 CROISSANT_CONFORMS_TO = "http://mlcommons.org/croissant/1.1"
 
 PAGE_TYPES = {"collection": "Collection", "analysis_result": "Analysis Result"}
-
-
-@dataclass(frozen=True)
-class ReleaseInfo:
-    """The dataset release fields the document needs."""
-
-    release_number: int
-    release_date: date | None
-    first_release_date: date | None
 
 
 # ----------------------------
@@ -297,7 +292,21 @@ def policy_usage_info(
 # ----------------------------
 
 
-def normalize_download(download: dict[str, Any]) -> dict[str, Any]:
+def requirement_text(value: str, requirements: list[dict[str, Any]]) -> str:
+    """The text the page shows for a download's requirements dropdown (e.g.
+    "Requires TCIA Data Retriever"): the requirement post for the same access
+    mechanism, else the dropdown value itself."""
+    mechanism = access_mechanism({"requirements": value, "url": "-"})
+    for requirement in requirements:
+        label = clean_text(requirement.get("download_requirement_label"))
+        if access_mechanism({"requirements": label, "url": "-"}) == mechanism:
+            return clean_text(requirement.get("requirement_text")) or value
+    return value
+
+
+def normalize_download(
+    download: dict[str, Any], requirements: list[dict[str, Any]]
+) -> dict[str, Any]:
     """Maps a formatted WordPress download page to the builder's fields. The
     payload link is the attached file's media URL, else download_url."""
     license_label = clean_text(download.get("data_license"))
@@ -314,7 +323,9 @@ def normalize_download(download: dict[str, Any]) -> dict[str, Any]:
         "description": clean_text(download.get("description")),
         "license_label": license_label,
         "license_url": license_url_from_label(license_label),
-        "requirements": clean_text(download.get("download_requirements")),
+        "requirements": requirement_text(
+            clean_text(download.get("download_requirements")), requirements
+        ),
         "download_size": clean_text(download.get("download_size")),
         "download_size_unit": clean_text(download.get("download_size_unit")),
         "download_types": as_list(download.get("download_type")),
@@ -743,14 +754,54 @@ def dataset_description(page: dict[str, Any], page_type: str, title: str) -> str
     return f"TCIA metadata record for {title}."
 
 
-def citation_text(title: str, doi: str, release: ReleaseInfo) -> str:
-    year = (
-        str(release.first_release_date.year) if release.first_release_date else "n.d."
+def is_data_citation(citation: dict[str, Any]) -> bool:
+    return clean_text(citation.get("tcia_citation_type")).casefold() == "data citation"
+
+
+def citation_statement(citation: dict[str, Any]) -> str:
+    return clean_text(citation.get("tcia_citation_statement")) or clean_text(
+        citation.get("tcia_citation_text")
     )
+
+
+def citation_text(
+    citations: list[dict[str, Any]], title: str, doi: str, published: str
+) -> str:
+    """The page's Data Citation, else a TCIA citation built from the page."""
+    for citation in citations:
+        if is_data_citation(citation):
+            text = citation_statement(citation)
+            if text:
+                return text
+    year = published[:4] or "n.d."
     url = doi_url(doi)
     if url:
         return f"{title}. The Cancer Imaging Archive. {year}. {url}"
     return f"{title}. The Cancer Imaging Archive. {year}."
+
+
+def publication_citations(citations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The page's other citations (publications, the TCIA paper)."""
+    output: list[dict[str, Any]] = []
+    for citation in citations:
+        if is_data_citation(citation):
+            continue
+        item: dict[str, Any] = {"@type": "CreativeWork"}
+        add_if_present(item, "name", citation_statement(citation))
+        doi = clean_text(citation.get("tcia_citation_doi"))
+        if doi:
+            item["identifier"] = doi
+            item["url"] = doi_url(doi)
+        if item.keys() != {"@type"}:
+            output.append(item)
+    return output
+
+
+def date_published(page: dict[str, Any], versions: list[dict[str, Any]]) -> str:
+    """The earliest version post's date, else the page's date_updated."""
+    dates = [clean_text(v.get("version_date")) for v in versions]
+    dates = [d for d in dates if d]
+    return min(dates) if dates else clean_text(page.get("date_updated"))
 
 
 def _download_entries(
@@ -844,7 +895,9 @@ def build_croissant(
     page: dict[str, Any],
     page_type: str,
     downloads: list[dict[str, Any]],
-    release: ReleaseInfo,
+    citations: list[dict[str, Any]] | None = None,
+    versions: list[dict[str, Any]] | None = None,
+    requirements: list[dict[str, Any]] | None = None,
     source_downloads: list[dict[str, Any]] | None = None,
     source_collections: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -853,6 +906,8 @@ def build_croissant(
     page_type is the wp_object_type of the dataset's page: "collection" or
     "analysis_result". source_downloads and source_collections only apply to an
     analysis result."""
+    citations = citations or []
+    requirements = requirements or []
     if page_type not in PAGE_TYPES:
         raise ValueError(f"Unsupported page type: {page_type}")
 
@@ -861,8 +916,9 @@ def build_croissant(
     doi = clean_text(page_field(page, page_type, "doi"))
     link = clean_text(page.get("view_url"))
 
-    normalized = [normalize_download(download) for download in downloads]
-    sources = [normalize_download(download) for download in source_downloads or []]
+    published = date_published(page, versions or [])
+    normalized = [normalize_download(d, requirements) for d in downloads]
+    sources = [normalize_download(d, requirements) for d in source_downloads or []]
     access_level = dataset_access_level(normalized)
     distribution, recordsets = _download_entries(normalized, short_title)
 
@@ -879,11 +935,11 @@ def build_croissant(
         "publisher": organization(),
         "includedInDataCatalog": data_catalog(),
         "license": dataset_licenses(normalized) or [TCIA_DATA_USAGE_POLICY_URL],
-        "citeAs": citation_text(title, doi, release),
+        "citeAs": citation_text(citations, title, doi, published),
         "keywords": dataset_keywords(page, page_type, short_title),
         "sdPublisher": organization(),
         "isLiveDataset": True,
-        "version": str(release.release_number),
+        "version": clean_text(page.get("version_number")),
         "conditionsOfAccess": conditions_of_access(access_level),
         "usageInfo": policy_usage_info(access_level),
         "distribution": distribution,
@@ -902,10 +958,9 @@ def build_croissant(
         property_value("TCIA dataset type", PAGE_TYPES[page_type]),
         property_value("DOI", doi),
     )
-    if release.first_release_date:
-        doc["datePublished"] = release.first_release_date.isoformat()
-    if release.release_date:
-        doc["dateModified"] = release.release_date.isoformat()
+    add_if_present(doc, "citation", publication_citations(citations))
+    add_if_present(doc, "datePublished", published)
+    add_if_present(doc, "dateModified", clean_text(page.get("date_updated")))
     doc["additionalProperty"] = present(
         property_value("TCIA access level", access_level),
         property_value("TCIA subjects", clean_text(page.get("subjects"))),
