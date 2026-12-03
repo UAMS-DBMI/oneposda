@@ -8192,11 +8192,29 @@ async def update_wp_download_page(transfer_id: int, recordset_release_id: int, d
     }
 
 
+# A Faspex public link always names the same package, so a resolved link is
+# kept for the life of the process; a failed one is tried again next time.
+_ASPERA_LINK_FOLDERS: dict[str, str] = {}
+
+
+async def _aspera_link_folder(link: str) -> Optional[str]:
+    """The name of the package folder a Faspex public link points to, or None."""
+    if link not in _ASPERA_LINK_FOLDERS:
+        try:
+            path = await asyncio.to_thread(faspex.resolve_public_link, link)
+        except (faspex.FaspexError, requests.RequestException, OSError):
+            return None
+        _ASPERA_LINK_FOLDERS[link] = path.name
+    return _ASPERA_LINK_FOLDERS[link]
+
+
 async def wp_page_states(release_id: int, db: Database) -> list[dict]:
     """For each recordset in a dataset release, whether its download page already
     points at the file its default destination puts there: the data file a
     WordPress transfer staged, or a generated retriever manifest. A manifest
     regenerated with new content has no media yet, so it reads as not current.
+    An Aspera download has no file: it is current when its link resolves to the
+    package folder the release's files were imported from (import_origin).
     Read live from WordPress (one read per page) -- Posda can't know whether a
     page was changed by hand. Shared by Disseminate's rows and the go-live gate."""
     rows = await db.fetch(
@@ -8206,7 +8224,13 @@ async def wp_page_states(release_id: int, db: Database) -> list[dict]:
                r.recordset_id, r.recordset_name, td.destination_abbr,
                rrf.file_name,
                dm.wp_object_id as download_post_id,
-               fm.wp_object_id as staged_media_id
+               fm.wp_object_id as staged_media_id,
+               case when td.destination_abbr = 'asp' then
+                   (select array_agg(distinct ie.import_origin)
+                    from recordset_release_file x
+                    join import_event ie on ie.import_event_id = x.import_event_id
+                    where x.recordset_release_id = tr.recordset_release_id)
+               end as import_origins
         from dataset_release_transfer drt
         join transfer_destination td using (destination_id)
         join transfer_recordset tr using (dataset_release_transfer_id)
@@ -8233,13 +8257,27 @@ async def wp_page_states(release_id: int, db: Database) -> list[dict]:
     states = []
     for row in rows:
         current_id = None
-        if row["download_post_id"] is not None and row["staged_media_id"] is not None:
-            try:
-                post = await wp_get(f"{wp_url('Download')}/{row['download_post_id']}")
-            except Exception:
-                post = None
-            current = (post or {}).get("download_file")
-            current_id = current.get("ID") if isinstance(current, dict) else current
+        if row["destination_abbr"] == "asp":
+            # Every imported file must come from the one folder the link names.
+            origins = {Path(o).name for o in row["import_origins"] or [] if o}
+            page_current = False
+            if row["download_post_id"] is not None and len(origins) == 1:
+                try:
+                    post = await wp_get(f"{wp_url('Download')}/{row['download_post_id']}")
+                except Exception:
+                    post = None
+                link = (post or {}).get("download_url")
+                page_current = bool(link) and await _aspera_link_folder(link) in origins
+        else:
+            if row["download_post_id"] is not None and row["staged_media_id"] is not None:
+                try:
+                    post = await wp_get(f"{wp_url('Download')}/{row['download_post_id']}")
+                except Exception:
+                    post = None
+                current = (post or {}).get("download_file")
+                current_id = current.get("ID") if isinstance(current, dict) else current
+            page_current = (row["staged_media_id"] is not None
+                            and str(current_id) == str(row["staged_media_id"]))
         states.append({
             "transfer_id": row["transfer_id"],
             "recordset_release_id": row["recordset_release_id"],
@@ -8250,8 +8288,7 @@ async def wp_page_states(release_id: int, db: Database) -> list[dict]:
             "file_name": row["file_name"],
             "staged_media_id": row["staged_media_id"],
             "current_media_id": int(current_id) if current_id not in (None, "", False) else None,
-            "page_current": row["staged_media_id"] is not None
-                            and str(current_id) == str(row["staged_media_id"]),
+            "page_current": page_current,
         })
     return states
 
