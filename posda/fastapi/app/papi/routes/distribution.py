@@ -4114,6 +4114,18 @@ class AsperaPackageSource(BaseModel):
     from_wp: bool = False
 
 
+# A work queue name: it becomes the work row's background_queue_name and the
+# Redis list the job is pushed on.
+_QUEUE_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+class AsperaImportRequest(AsperaPackageSource):
+    # Queue the job here instead of the operation's work_queue_<priority>.
+    # Nothing checks that a worker reads it: a wrong name leaves the job
+    # waiting and the draft locked.
+    queue: Optional[str] = None
+
+
 _DRAFT_LOCK_Q = """
     select d.locked_by_invocation_id,
            exists (select 1 from work w
@@ -4204,8 +4216,10 @@ async def _resolve_aspera_package(
     return path
 
 
-def _launch_aspera_import(draft_id: int, folder: str, username: str) -> int:
-    """Queue the import job; return its subprocess_invocation_id. Uses its own
+def _launch_aspera_import(draft_id: int, folder: str, username: str,
+                          queue: Optional[str] = None) -> tuple[int, str]:
+    """Queue the import job, on `queue` if given; return its
+    subprocess_invocation_id and the queue it went on. Uses its own
     connection: posda.database shares one per process across threads, and
     launch toggles autocommit and commits on it."""
     conn = psycopg2.connect(dbname="posda_files")
@@ -4218,10 +4232,11 @@ def _launch_aspera_import(draft_id: int, folder: str, username: str) -> int:
             {"draft_id": str(draft_id), "package_folder": folder, "notify": username},
         )
         plan = background_launch.LaunchPlan(
-            operation=operation, params=params, input_lines=[], user=username)
+            operation=operation, params=params, input_lines=[], user=username,
+            queue_name_override=queue)
         result = background_launch.launch(
             conn, plan, import_file=launch_import_file, push_work=launch_push_work)
-        return result.subprocess_invocation_id
+        return result.subprocess_invocation_id, result.queue_name
     finally:
         conn.close()
 
@@ -4270,10 +4285,17 @@ async def preview_recordset_draft_files_from_aspera(
 # Start importing an Aspera package into the draft: lock it and queue the job.
 async def start_recordset_draft_import_from_aspera(
         draft_id: int,
-        payload: AsperaPackageSource,
+        payload: AsperaImportRequest,
         current_user: User = logged_in_user,
         db: Database = Depends()):
 
+    if payload.queue is not None and not _QUEUE_NAME.fullmatch(payload.queue):
+        api_error(
+            "VALIDATION_ERROR",
+            "A queue name is 1-64 letters, digits, _ or -",
+            {"queue": payload.queue},
+            422,
+        )
     path = await _resolve_aspera_package(draft_id, payload, db)
     async with db.transaction() as conn:
         # Holding the row serializes concurrent starts; a job that ends before
@@ -4287,8 +4309,9 @@ async def start_recordset_draft_import_from_aspera(
             api_error("NOT_FOUND", "Recordset draft not found", {"draft_id": draft_id}, 404)
         await _refuse_if_draft_locked(conn, draft_id)
         try:
-            invocation_id = await asyncio.to_thread(
-                _launch_aspera_import, draft_id, path.name, current_user.username)
+            invocation_id, queue_name = await asyncio.to_thread(
+                _launch_aspera_import, draft_id, path.name, current_user.username,
+                payload.queue)
         except background_launch.LaunchError as e:
             api_error("LAUNCH_FAILED", str(e), {"operation": ASPERA_IMPORT_OPERATION}, 500)
         await conn.execute(
@@ -4300,6 +4323,7 @@ async def start_recordset_draft_import_from_aspera(
         "draft_id": draft_id,
         "folder": path.name,
         "subprocess_invocation_id": invocation_id,
+        "queue": queue_name,
     })
 
 
