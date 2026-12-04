@@ -8,6 +8,7 @@ from ..util import printe
 import sys
 import os
 from io import StringIO
+from urllib.parse import quote
 import tempfile
 from datetime import datetime
 
@@ -30,6 +31,7 @@ class TrueBackgroundProcess:
         self.notify_address = notify_address
         self.activity_id = activity_id
         self.reports = {}
+        self.named_downloads = set()
 
         self.parent_pid = None
         self.child_pid = None
@@ -112,14 +114,20 @@ class TrueBackgroundProcess:
         """
         print(file=self.email, *args, **kwargs)
 
-    def create_report(self, name="Default Report"):
-        """Start a new (named) report, and return a file-like object for it"""
+    def create_report(self, name="Default Report", named_download=False):
+        """Start a new (named) report, and return a file-like object for it
+
+        named_download: make the report's download link save the file as
+        "<name>.csv" instead of the server's default name.
+        """
         if name in self.reports:
             raise ValueError("Report with this name already exists!")
         if self.child_pid is None or self.parent_pid is None:
             raise RuntimeError("Cannot create report until after daemonize!")
 
         self.reports[name] = tempfile.NamedTemporaryFile(mode="w", delete=False)
+        if named_download:
+            self.named_downloads.add(name)
         return self.reports[name]
 
 
@@ -156,6 +164,8 @@ class TrueBackgroundProcess:
             file_id = insert_file(report.name)
             os.unlink(report.name)
             url = make_csv(file_id)
+            if report_name in self.named_downloads:
+                url += "?filename=" + quote(f"{report_name}.csv")
             if not skip_query:
                 Query('CreateBackgroundReport').execute(
                     background_subprocess_id=self.background_id,
@@ -236,6 +246,7 @@ class TrueBackgroundProcess:
 class CLBackgroundProcess(TrueBackgroundProcess):
     def __init__(self, activity_id):
         self.reports = {}
+        self.named_downloads = set()
         self.child_pid = 0
         self.parent_pid = 0
         self.start_time = datetime.now()

@@ -16,11 +16,11 @@ Options are written as --name=<value> in the operation's command line so that
 a blank value stays in place instead of dropping out of the command line.
 
 Produces:
-  * "Timepoint Patient Summary": one row per patient with file, study and
+  * "tp_patient_summary_act<A>_tp<T>": one row per patient with file, study and
     series counts, and the part of the file report that holds the patient.
-  * "Timepoint File Report [NNN] (first_patient -> last_patient)": one row per
-    file with the same columns as the AllFilesInActivityTimepointReport query
-    (activity, file, patient, study, series and SOP details).
+  * "tp_file_report_act<A>_tp<T>" (with _0001, _0002, ... when split): one
+    row per file with the same columns as the AllFilesInActivityTimepointReport
+    query (activity, file, patient, study, series and SOP details).
 
 Patients are packed into parts in patient_id order. A patient with more files
 than max_rows gets a part of their own, which is then larger than max_rows.
@@ -173,20 +173,19 @@ def pack_patients(patients: list[tuple[str, list]], max_rows: int
     return parts
 
 
-def part_name(index: int, num_parts: int, part: list[tuple[str, list]]) -> str:
+def part_name(base: str, index: int, num_parts: int) -> str:
+    """tp_file_report_act<A>_tp<T>, with _0001, _0002, ... when split."""
     if num_parts == 1:
-        return "Timepoint File Report"
-    first = part[0][0] or "(no patient)"
-    last = part[-1][0] or "(no patient)"
-    return f"Timepoint File Report [{index:03d}] ({first} -> {last})"
+        return base
+    return f"{base}_{index:04d}"
 
 
-def write_file_reports(background, header, parts) -> dict[str, int]:
+def write_file_reports(background, header, parts, base: str) -> dict[str, int]:
     """Write one report per part; return patient_id -> part number."""
     part_of_patient = {}
     for index, part in enumerate(parts, start=1):
-        name = part_name(index, len(parts), part)
-        writer = csv.writer(background.create_report(name))
+        name = part_name(base, index, len(parts))
+        writer = csv.writer(background.create_report(name, named_download=True))
         writer.writerow(header)
         num_rows = 0
         for patient_id, rows in part:
@@ -197,8 +196,8 @@ def write_file_reports(background, header, parts) -> dict[str, int]:
     return part_of_patient
 
 
-def write_summary(background, patients, part_of_patient) -> None:
-    writer = csv.writer(background.create_report("Timepoint Patient Summary"))
+def write_summary(background, patients, part_of_patient, name: str) -> None:
+    writer = csv.writer(background.create_report(name, named_download=True))
     writer.writerow(SUMMARY_HEADER)
     for patient_id, rows in patients:
         writer.writerow([
@@ -270,8 +269,11 @@ def main(args: argparse.Namespace) -> None:
             print(f"Patient {patient_id or '(no patient)'} has {len(rows)} "
                   f"files, more than max_rows; their report is larger")
 
-    part_of_patient = write_file_reports(background, header, parts)
-    write_summary(background, patients, part_of_patient)
+    suffix = f"act{activity_id}_tp{timepoint_id}"
+    part_of_patient = write_file_reports(
+        background, header, parts, f"tp_file_report_{suffix}")
+    write_summary(background, patients, part_of_patient,
+                  f"tp_patient_summary_{suffix}")
 
     if len(parts) == 1:
         split = "in one report"
