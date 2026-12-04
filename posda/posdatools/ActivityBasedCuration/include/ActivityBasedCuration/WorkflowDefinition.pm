@@ -348,6 +348,10 @@ This step should not be needed if your data was imported through CTP",
         caption => "Produce Condensed Activity Timepoint Report",
         action =>  "CondensedActivityTimepointReport",
       },
+      {
+        caption => "Produce Timepoint File Report",
+        action =>  "TimepointFileReport",
+      },
     ],
     queries => [
        {
