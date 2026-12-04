@@ -152,13 +152,13 @@ sub SpecificInitialize {
         sync => 'Update();',
         query_name => 'VerboseActivityReport'
       },
-            {
+      {
         caption => "Timepoint File Report",
-        op => 'setForegroundQuery',
-        id => 'query_menu_setForegroundQuery4',
-        mode => 'Queries',
+        op => 'InvokeNewOperation',
+        id => 'menu_op_TimepointFileReport',
         sync => 'Update();',
-        query_name => 'AllFilesInActivityTimepointReport'
+        operation => 'TimepointFileReport',
+        special => '',
       },
       {
         caption => "Visual Reviews",

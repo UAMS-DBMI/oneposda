@@ -1,0 +1,6 @@
+:operation_name: TimepointFileReport
+:command_line: TimepointFileReport.py <?bkgrnd_id?> --activity_id=<activity_id> --activity_timepoint_id=<activity_timepoint_id> --notify=<notify> --max_rows=<max_rows>
+:operation_type: background_process
+:input_line_format:
+:tags: ['activity_timepoint_reports']
+:can_chain:
