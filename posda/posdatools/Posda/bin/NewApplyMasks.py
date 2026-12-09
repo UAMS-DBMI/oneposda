@@ -24,6 +24,13 @@ from psycopg2.extras import execute_values
 
 from pprint import pprint
 
+# When reading some Implicit VR files, pydicom may encounter a length mismatch
+# for some elements. By default, it raises an error. Setting this to True will
+# convert those elements to UN (Unknown) VR instead of raising an error.
+# This does mean that when writing as Explicit the VR will be forced to UN,
+# but this has only ocurred on private tags anyway.
+pydicom.config.convert_wrong_length_to_UN = True
+
 # the real one
 TCIA_UID_ROOT = "1.3.6.1.4.1.14519.5.2.1"
 # for testing only, use an easily identifable root
