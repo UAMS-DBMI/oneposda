@@ -27,6 +27,9 @@ FASPEX_PATH = "/aspera/faspex"
 PACKAGE_FOLDER_SUFFIX = ".aspera-package"
 WRAPPER_PREFIX = "PKG - "
 STUB_SUFFIX = ".asp-trapd-lnk"
+# Not data: checksum lists and folder settings left by Windows and macOS.
+SKIPPED_SUFFIXES = (".sums",)
+SKIPPED_NAMES = {"desktop.ini", ".ds_store"}
 TIMEOUT_SECONDS = 30
 
 
@@ -125,13 +128,20 @@ def stub_file_name(relative: PurePosixPath) -> str:
     return (relative.parent / name).as_posix()
 
 
+def is_skipped(file_name: str) -> bool:
+    """Whether a package file is left out of the listing (and so of imports)."""
+    name = PurePosixPath(file_name).name.lower()
+    return name in SKIPPED_NAMES or name.endswith(SKIPPED_SUFFIXES)
+
+
 def package_files(
     folder: Path, nas_root: Path = NAS_ROOT
 ) -> Iterator[tuple[str, Path]]:
-    """Yield (file_name, path) for each file in a package.
+    """Yield (file_name, path) for each data file in a package.
 
     file_name is the path inside the package, below the PKG wrapper. For a
     stub, path is the stub's target under nas_root rather than the stub.
+    Checksum lists and OS folder settings are left out (see is_skipped).
     """
     wrappers = [
         p for p in folder.iterdir() if p.is_dir() and p.name.startswith(WRAPPER_PREFIX)
@@ -146,8 +156,10 @@ def package_files(
             continue
         relative = PurePosixPath(path.relative_to(content).as_posix())
         if path.name.endswith(STUB_SUFFIX):
-            yield stub_file_name(relative), resolve_stub(path, nas_root, listed)
-        else:
+            file_name = stub_file_name(relative)
+            if not is_skipped(file_name):
+                yield file_name, resolve_stub(path, nas_root, listed)
+        elif not is_skipped(relative.name):
             yield relative.as_posix(), path
 
 

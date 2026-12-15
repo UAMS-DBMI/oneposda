@@ -82,6 +82,19 @@ def test_package_files_names_below_wrapper_and_resolves_stubs(
     }
 
 
+def test_package_files_leaves_out_checksums_and_os_files(tmp_path: Path) -> None:
+    folder, nas = make_package(tmp_path)
+    content = folder / "PKG - Pkg"
+    (content / "Pkg.sums").write_text("abc  CMB-OV/a.svs")
+    (content / ".Other.sums.asp-trapd-lnk").write_text("pathology/Other.sums")
+    (content / "CMB-OV" / "Desktop.ini").write_text("")
+    (content / "CMB-OV" / ".DS_Store").write_text("")
+
+    names = {name for name, _ in package_files(folder, nas_root=nas)}
+
+    assert names == {"CMB-OV/a.svs", "CMB-OV/notes.xml"}
+
+
 def test_package_files_rejects_stub_with_missing_target(tmp_path: Path) -> None:
     folder, nas = make_package(tmp_path)
     (nas / "pathology" / "curated" / "a.svs").unlink()
