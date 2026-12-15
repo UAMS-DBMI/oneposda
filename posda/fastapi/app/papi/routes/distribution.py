@@ -3508,7 +3508,12 @@ async def get_recordset_draft_files(
 _FILE_SET_SUMMARY_SQL = """
     with s as (
         select
-            fl.file_type,
+            -- file.file_type is libmagic's full description (one per JPEG
+            -- timestamp/size), so group by the file name's extension instead.
+            case when fl.is_dicom_file then 'DICOM'
+                 else coalesce(upper(substring(x.file_name from '[.]([^./]+)$')),
+                               'no extension')
+            end                               as file_type,
             fl.is_dicom_file,
             fse.file_id is not null           as has_series,
             fse.modality,
