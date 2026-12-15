@@ -39,6 +39,23 @@ def test_parse_public_link_accepts_stripped_padding() -> None:
     assert parse_public_link(link)[2] == "7"
 
 
+@pytest.mark.parametrize("path", ["/", ""])
+def test_parse_public_link_accepts_short_form(path: str) -> None:
+    query = make_link({"package_id": "1317", "passcode": "x"}).partition("?")[2]
+
+    base, _, package_id = parse_public_link(f"https://faspex.example.org{path}?{query}")
+
+    assert base == BASE
+    assert package_id == "1317"
+
+
+def test_parse_public_link_rejects_other_path() -> None:
+    query = make_link({"package_id": "1317"}).partition("?")[2]
+
+    with pytest.raises(FaspexError):
+        parse_public_link(f"https://faspex.example.org/elsewhere?{query}")
+
+
 def test_parse_public_link_rejects_link_without_context() -> None:
     with pytest.raises(FaspexError):
         parse_public_link(f"{BASE}/public/package?redirected=true")

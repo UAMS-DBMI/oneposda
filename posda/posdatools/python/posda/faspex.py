@@ -1,7 +1,8 @@
 """Resolve Faspex 5 public links and the contents of Aspera packages on /nas.
 
-A public link (``.../aspera/faspex/public/package?context=<base64 JSON>``)
-names one package. Faspex stores each package under /nas/faspex as
+A public link (``.../aspera/faspex/public/package?context=<base64 JSON>``, or
+the short ``https://<host>/?context=...``) names one package. Faspex stores each
+package under /nas/faspex as
 ``<title> - <package_uuid>.aspera-package``, with its files below a
 ``PKG - <title>/`` wrapper folder. An entry is either a real file or a trapd
 link stub (``.<name>.asp-trapd-lnk``), a small text file holding a
@@ -41,7 +42,9 @@ def parse_public_link(url: str) -> tuple[str, str, str]:
     """Return (base_url, context, package_id) from a Faspex 5 public link."""
     parts = urlsplit(url)
     contexts = parse_qs(parts.query).get("context")
-    marker = parts.path.find(FASPEX_PATH)
+    # The short form has no path; Faspex still lives under FASPEX_PATH.
+    path = FASPEX_PATH if parts.path in ("", "/") else parts.path
+    marker = path.find(FASPEX_PATH)
     if not contexts or marker < 0:
         raise FaspexError(f"not a Faspex public link: {url}")
     # parse_qs turns an unescaped '+' into a space; base64 needs it back.
@@ -52,7 +55,7 @@ def parse_public_link(url: str) -> tuple[str, str, str]:
     except (binascii.Error, ValueError, KeyError, TypeError) as e:
         raise FaspexError(f"unreadable public link context: {url}") from e
     base = urlunsplit(
-        (parts.scheme, parts.netloc, parts.path[: marker + len(FASPEX_PATH)], "", "")
+        (parts.scheme, parts.netloc, path[: marker + len(FASPEX_PATH)], "", "")
     )
     return base, context, str(package_id)
 
