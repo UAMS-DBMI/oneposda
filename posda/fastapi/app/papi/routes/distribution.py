@@ -4355,10 +4355,25 @@ async def get_recordset_draft_import_status(draft_id: int, db: Database = Depend
                 """,
                 holder,
             )
+        # The job's comment is the only link from its import event to the draft
+        # (ImportAsperaPackageToDraft.py). It makes the event once it has
+        # listed the whole package, and closes it after the last file.
+        last_import = await conn.fetchrow(
+            """
+            select import_event_id, import_origin, import_expected_count,
+                   import_time, import_close_time
+            from import_event
+            where import_comment = $1
+            order by import_event_id desc
+            limit 1
+            """,
+            f"Aspera package into recordset draft {draft_id}",
+        )
     return item_response({
         "draft_id": draft_id,
         "locked": holder is not None,
         "job": dict(job) if job else None,
+        "last_import": dict(last_import) if last_import else None,
     })
 
 
